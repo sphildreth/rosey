@@ -4,7 +4,7 @@ Rosey is a media organizer for Jellyfin.
 
 ## Requirements
 
-- Rust stable toolchain
+- Rust 1.100.1 or newer (workspace `rust-version`; required by DecentDB 3.0.0)
 - Cargo
 - A terminal with ANSI support
 - For Windows, Windows Terminal is recommended

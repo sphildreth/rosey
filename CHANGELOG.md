@@ -86,6 +86,12 @@ date or duration estimates.
   the alternate screen on normal exit, errors, and panics.
 - **Journal durability:** entries are flushed and `sync_data` is attempted, and
   temporary journal names include the process ID and nanoseconds.
+- **Dependency refresh:** workspace dependencies were updated to their latest
+  releases. DecentDB moved from the `v2.18.0` git tag to `v3.0.0` (existing
+  database and WAL formats remain compatible); `walkdir` moved from 2.5 to
+  3.1.1, and `anyhow`, `clap`, `regex`, `serde`, `serde_json`, and `tokio`
+  were refreshed. The workspace MSRV is now Rust 1.100.1 to match DecentDB
+  3.0.0, and the README badge/requirements were updated accordingly.
 - **Documentation and design records:** README, configuration, safety model,
   user guide, and troubleshooting now describe the implemented behavior; the
   ADR index includes ADR-0007, ADR-0008, and ADR-0010; ADR-0004 is marked

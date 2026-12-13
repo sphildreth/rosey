@@ -9,7 +9,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-green"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%26%20Linux-8A2BE2">
-  <img alt="Rust" src="https://img.shields.io/badge/rust-1.88%2B-orange">
+  <img alt="Rust" src="https://img.shields.io/badge/rust-1.100.1%2B-orange">
   <img alt="UI" src="https://img.shields.io/badge/UI-Ratatui-41b883">
 </p>
 
@@ -67,7 +67,7 @@ Optional release validation can include live TMDB/TVDB smoke tests with user-pro
 
 **Requirements**
 
-- Rust 1.88 or newer (workspace `rust-version`)
+- Rust 1.100.1 or newer (workspace `rust-version`, required by DecentDB 3.0)
 - Cargo
 - A terminal with ANSI support; Windows Terminal is recommended on Windows
 - `ffprobe` available on `PATH` for duration checks when movie duration validation is enabled
