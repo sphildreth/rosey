@@ -6,6 +6,34 @@ pub fn score_identification(item: &MediaItem) -> Score {
     score_identification_result(&result)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdProvenance {
+    /// An ID parsed from a sidecar `.nfo` file.
+    Nfo,
+    /// An ID confirmed by a provider or provider cache lookup.
+    Confirmed,
+    /// An ID parsed from the directory or file name and not yet confirmed.
+    Path,
+}
+
+fn id_provenance(item: &MediaItem) -> IdProvenance {
+    if item.nfo.get("_source").and_then(|value| value.as_deref()) == Some("identification") {
+        IdProvenance::Confirmed
+    } else if item.nfo.get("_id_source").and_then(|value| value.as_deref()) == Some("path") {
+        IdProvenance::Path
+    } else {
+        IdProvenance::Nfo
+    }
+}
+
+fn id_label(provenance: IdProvenance) -> &'static str {
+    match provenance {
+        IdProvenance::Nfo => "NFO",
+        IdProvenance::Confirmed => "identification",
+        IdProvenance::Path => "path",
+    }
+}
+
 pub fn score_identification_result(result: &IdentificationResult) -> Score {
     let mut confidence: i16 = 0;
     let mut reasons: Vec<String> = Vec::new();
@@ -17,16 +45,30 @@ pub fn score_identification_result(result: &IdentificationResult) -> Score {
     }
 
     if !item.nfo.is_empty() {
-        let source = item.nfo.get("_source").and_then(|v| v.as_deref()).unwrap_or("file");
-        let label = if source == "file" { "NFO" } else { "identification" };
+        let provenance = id_provenance(item);
+        let label = id_label(provenance);
 
-        if item.nfo.get("imdbid").and_then(|v| v.as_ref()).is_some() {
+        // Path-embedded IDs are unconfirmed metadata. They must never raise the score
+        // enough to auto-move a file; only NFO IDs and provider-confirmed IDs do.
+        let has_imdb = item.nfo.get("imdbid").and_then(|v| v.as_ref()).is_some();
+        let has_tmdb = item.nfo.get("tmdbid").and_then(|v| v.as_ref()).is_some();
+        let has_tvdb = item.nfo.get("tvdbid").and_then(|v| v.as_ref()).is_some();
+
+        if provenance == IdProvenance::Path {
+            if has_imdb {
+                reasons.push("IMDB ID from path (unconfirmed)".to_string());
+            } else if has_tmdb {
+                reasons.push("TMDB ID from path (unconfirmed)".to_string());
+            } else if has_tvdb {
+                reasons.push("TVDB ID from path (unconfirmed)".to_string());
+            }
+        } else if has_imdb {
             confidence += 50;
             reasons.push(format!("IMDB ID from {label}"));
-        } else if item.nfo.get("tmdbid").and_then(|v| v.as_ref()).is_some() {
+        } else if has_tmdb {
             confidence += 45;
             reasons.push(format!("TMDB ID from {label}"));
-        } else if item.nfo.get("tvdbid").and_then(|v| v.as_ref()).is_some() {
+        } else if has_tvdb {
             confidence += 40;
             reasons.push(format!("TVDB ID from {label}"));
         }
@@ -34,12 +76,20 @@ pub fn score_identification_result(result: &IdentificationResult) -> Score {
 
     if item.title.is_some() {
         if item.nfo.get("title").and_then(|v| v.as_ref()).is_some() {
-            let source = item.nfo.get("_source").and_then(|v| v.as_deref()).unwrap_or("file");
-            let label = if source == "file" { "NFO" } else { "identification" };
+            let label = if item.nfo.get("_source").and_then(|value| value.as_deref())
+                == Some("identification")
+            {
+                "identification"
+            } else {
+                "NFO"
+            };
             confidence += 20;
             reasons.push(format!("Title from {label}"));
         } else {
-            confidence += 10;
+            // A parsed title is the core offline signal; title + year (movies) or
+            // title + season/episode (episodes) must reach the yellow band without
+            // any external ID (ADR-0008).
+            confidence += 20;
             reasons.push("Title from filename".to_string());
         }
     } else {
@@ -49,7 +99,7 @@ pub fn score_identification_result(result: &IdentificationResult) -> Score {
 
     if matches!(item.kind, MediaKind::Movie | MediaKind::Show) {
         if let Some(year) = item.year {
-            confidence += 15;
+            confidence += 20;
             reasons.push(format!("Year identified: {year}"));
         } else {
             confidence -= 10;
@@ -62,7 +112,7 @@ pub fn score_identification_result(result: &IdentificationResult) -> Score {
             confidence += 20;
             reasons.push(format!("Season/episode identified: S{season:02}E{episode:02}"));
         } else if let Some(date) = &item.date {
-            confidence += 15;
+            confidence += 20;
             reasons.push(format!("Date episode identified: {date}"));
         } else {
             confidence -= 15;

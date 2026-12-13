@@ -275,6 +275,7 @@ pub struct AppState {
     pub should_quit: bool,
     pub show_confirmation: bool,
     pub pending_delete: Option<PendingDelete>,
+    pub pending_cleanup: bool,
 
     pub source_path: Utf8PathBuf,
     pub movies_target: Option<Utf8PathBuf>,
@@ -350,6 +351,7 @@ impl AppState {
             should_quit: false,
             show_confirmation: false,
             pending_delete: None,
+            pending_cleanup: false,
 
             source_path,
             movies_target,

@@ -13,7 +13,7 @@ Implemented for the Python `Identifier` behavior used by CLI and TUI workflows. 
 - `movies_always_in_own_directory` checks for season folders, show roots, and sibling media files.
 - `minimum_movie_duration_minutes` checks through `ffprobe`, with fast-path skipping for TUI planning.
 - Identifier-level companion discovery from same-directory images/subtitles and subtitle subdirectories.
-- Path `[tmdbid-*]` extraction without treating the ID as confirmed metadata unless provider lookup succeeds.
+- Path `[tmdbid-*]` extraction without treating the ID as confirmed metadata unless provider lookup succeeds. Path hints are stored under `path_tmdbid` / `path_imdbid`; only NFO or provider-confirmed IDs populate the trusted `tmdbid` / `imdbid` keys (ADR-0010).
 - Provider-backed movie confirmation from TMDB/cache when online providers are configured.
 
 ## Intentional Deviations

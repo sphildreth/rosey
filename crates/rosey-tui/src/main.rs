@@ -5,6 +5,7 @@ mod theme;
 use anyhow::Result;
 use camino::Utf8PathBuf;
 use crossterm::{
+    cursor,
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -12,23 +13,60 @@ use crossterm::{
 use ratatui::backend::CrosstermBackend;
 use rosey_core::{
     config_path, init_fallback_tracing, init_tracing, load_config, plan_path, save_config,
-    score_identification_result, IdentifyOptions, MediaKind,
+    score_identification_result, IdentifyOptions, MediaKind, TvShow,
 };
 use rosey_fs::{
-    move_with_sidecars_journaled, scan_with_progress, OperationJournal, ScanOptions, ScanResult,
+    move_file_transactional_journaled, move_with_sidecars_journaled, scan_with_progress,
+    MoveAction, OperationJournal, ScanOptions, ScanResult,
 };
 use rosey_metadata::{BatchIdentifier, ProviderManager};
 use std::{
     fs,
+    io::Write,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
 
 use app::{
-    AppState, IdentifiedItem, ManualEditTarget, ManualProviderResult, Screen, SortColumn,
-    TransferItem, TransferState,
+    AppState, IdentifiedItem, ManualEditTarget, ManualProviderResult, PendingDelete, Screen,
+    SortColumn, TransferItem, TransferState,
 };
+
+/// Restore the terminal even when the application panics or returns early.
+fn restore_terminal() {
+    let mut stdout = std::io::stdout();
+    let _ = disable_raw_mode();
+    let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture, cursor::Show);
+    let _ = stdout.flush();
+}
+
+struct TerminalSession;
+
+impl TerminalSession {
+    fn start() -> Result<Self> {
+        enable_raw_mode()?;
+        if let Err(error) = execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
+            let _ = disable_raw_mode();
+            return Err(error.into());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        default_hook(info);
+    }));
+}
 
 fn main() -> Result<()> {
     let config = load_config();
@@ -36,6 +74,7 @@ fn main() -> Result<()> {
         eprintln!("Warning: failed to initialize Rosey logging: {err}");
         init_fallback_tracing();
     }
+    install_panic_hook();
 
     let mut args = std::env::args().skip(1);
     let source_arg = args.next().map(Utf8PathBuf::from);
@@ -60,10 +99,8 @@ fn main() -> Result<()> {
 
     let mut app = AppState::new(&config, source_path, movies_target, tv_target);
 
-    enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
+    let session = TerminalSession::start()?;
+    let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = ratatui::Terminal::new(backend)?;
 
     app.add_log("Rosey TUI started");
@@ -71,10 +108,7 @@ fn main() -> Result<()> {
     let tick_rate = Duration::from_millis(100);
     let result = run_app(&mut terminal, &mut app, tick_rate);
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
-    terminal.show_cursor()?;
-
+    drop(session);
     result?;
     Ok(())
 }
@@ -126,6 +160,8 @@ enum WorkerMessage {
         total: usize,
         elapsed: Duration,
         journal_path: Option<Utf8PathBuf>,
+        assets_moved: usize,
+        asset_errors: Vec<String>,
     },
     ManualSearchComplete {
         results: Vec<ManualProviderResult>,
@@ -268,16 +304,41 @@ fn run_app(
                                 }
                             }
                         }
-                        KeyCode::Delete => match app.delete_pending_plan_file_from_disk() {
-                            Ok(()) => app.add_log("Source file deleted from plan removal dialog"),
-                            Err(err) => {
-                                app.add_log(format!("Source file delete failed: {err}"));
-                                app.set_operation("Delete failed", err);
+                        KeyCode::Char('D')
+                            if matches!(
+                                app.pending_delete,
+                                Some(PendingDelete::PlanItem { .. })
+                            ) =>
+                        {
+                            match app.delete_pending_plan_file_from_disk() {
+                                Ok(()) => {
+                                    app.add_log("Source file deleted from plan removal dialog")
+                                }
+                                Err(err) => {
+                                    app.add_log(format!("Source file delete failed: {err}"));
+                                    app.set_operation("Delete failed", err);
+                                }
                             }
-                        },
+                        }
                         KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                             app.cancel_pending_delete();
                             app.add_log("Delete action cancelled");
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                if app.pending_cleanup {
+                    match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            app.pending_cleanup = false;
+                            cleanup_after_move(app);
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                            app.pending_cleanup = false;
+                            app.set_operation("Cleanup cancelled", "No files were deleted.");
+                            app.add_log("Cleanup cancelled");
                         }
                         _ => {}
                     }
@@ -320,6 +381,14 @@ fn run_app(
                         }
                         _ => {}
                     }
+                    continue;
+                }
+
+                if key.code == KeyCode::Esc && !app.search_query.is_empty() {
+                    app.search_query.clear();
+                    app.rebuild_filtered();
+                    app.set_operation("Filter cleared", "Showing the full move plan.");
+                    app.add_log("Plan filter cleared");
                     continue;
                 }
 
@@ -389,7 +458,13 @@ fn run_app(
                         worker_rx = request_plan(app);
                     }
                     KeyCode::Char('m') if !app.identified_items.is_empty() && !app.is_busy() => {
-                        if app.conflict_policy_ask && has_destination_conflicts(app) {
+                        if !app.search_query.is_empty() {
+                            app.set_operation(
+                                "Move blocked",
+                                "A plan filter is active. Press Esc to clear it before moving.",
+                            );
+                            app.add_log("Move blocked: clear the plan filter before moving");
+                        } else if app.conflict_policy_ask && has_destination_conflicts(app) {
                             app.current_screen = Screen::TransferQueue;
                             app.set_operation(
                                 "Conflict policy needed",
@@ -431,7 +506,20 @@ fn run_app(
                     KeyCode::Char('x')
                         if app.current_screen == Screen::TransferQueue && !app.is_busy() =>
                     {
-                        cleanup_after_move(app);
+                        if app.dry_run {
+                            app.set_operation(
+                                "Cleanup skipped",
+                                "Cleanup is disabled in dry-run mode.",
+                            );
+                            app.add_log("Cleanup skipped: dry-run mode");
+                        } else {
+                            app.pending_cleanup = true;
+                            app.set_operation(
+                                "Confirm cleanup",
+                                "Press y to delete matching source files and empty directories.",
+                            );
+                            app.add_log("Cleanup confirmation opened");
+                        }
                     }
                     KeyCode::Char('/') => {
                         app.filter_input_active = true;
@@ -860,6 +948,7 @@ fn start_move(app: &mut AppState) -> Option<Receiver<WorkerMessage>> {
     let conflict_policy = app.conflict_policy;
     let dry_run = app.dry_run;
     let total = items.len();
+    let shows = app.tv_shows.clone();
 
     if review_count > 0 {
         app.add_log(format!("Move excludes {review_count} item(s) below the confidence threshold"));
@@ -898,6 +987,8 @@ fn start_move(app: &mut AppState) -> Option<Receiver<WorkerMessage>> {
             "move journal prepared"
         );
 
+        let mut moved_sources = std::collections::HashSet::new();
+
         for (index, item) in items.into_iter().enumerate() {
             let result = move_with_sidecars_journaled(
                 &item.media_item,
@@ -908,6 +999,7 @@ fn start_move(app: &mut AppState) -> Option<Receiver<WorkerMessage>> {
             );
             let state = if result.success {
                 succeeded += 1;
+                moved_sources.insert(item.media_item.source_path.clone());
                 if dry_run {
                     TransferState::WouldMove
                 } else if !result.skipped.is_empty()
@@ -947,6 +1039,28 @@ fn start_move(app: &mut AppState) -> Option<Receiver<WorkerMessage>> {
             });
         }
 
+        let mut assets_moved = 0;
+        let mut asset_errors = Vec::new();
+        for (source, destination) in show_assets_for_moved_shows(&shows, &moved_sources) {
+            match move_file_transactional_journaled(
+                &source,
+                &destination,
+                conflict_policy,
+                dry_run,
+                journal.as_ref(),
+            ) {
+                Ok((true, action)) => {
+                    if !dry_run && !matches!(action, MoveAction::Skipped | MoveAction::WouldMove) {
+                        assets_moved += 1;
+                    }
+                }
+                Ok((false, _)) => asset_errors.push(format!("Failed to move show asset {source}")),
+                Err(error) => {
+                    asset_errors.push(format!("Failed to move show asset {source}: {error}"))
+                }
+            }
+        }
+
         if let Some(journal) = journal {
             journal.close();
         }
@@ -954,6 +1068,8 @@ fn start_move(app: &mut AppState) -> Option<Receiver<WorkerMessage>> {
         tracing::debug!(
             succeeded,
             total,
+            assets_moved,
+            asset_errors = asset_errors.len(),
             elapsed_ms = started.elapsed().as_millis(),
             "move worker complete"
         );
@@ -962,10 +1078,47 @@ fn start_move(app: &mut AppState) -> Option<Receiver<WorkerMessage>> {
             total,
             elapsed: started.elapsed(),
             journal_path,
+            assets_moved,
+            asset_errors,
         });
     });
 
     Some(rx)
+}
+
+/// Show/season assets are moved only when every episode of the show moved successfully,
+/// so a partially-failed or below-threshold show never leaves orphaned artwork behind.
+fn show_assets_for_moved_shows(
+    shows: &[TvShow],
+    moved_sources: &std::collections::HashSet<Utf8PathBuf>,
+) -> Vec<(Utf8PathBuf, Utf8PathBuf)> {
+    let mut assets = Vec::new();
+    for show in shows {
+        let episodes: Vec<&rosey_core::IdentifiedEpisode> =
+            show.seasons.iter().flat_map(|season| season.episodes.iter()).collect();
+        if episodes.is_empty()
+            || !episodes.iter().all(|episode| moved_sources.contains(&episode.item.source_path))
+        {
+            continue;
+        }
+
+        assets.extend(
+            show.show_assets
+                .iter()
+                .filter(|asset| asset.destination.is_absolute())
+                .map(|asset| (asset.source_path.clone(), asset.destination.clone())),
+        );
+        for season in &show.seasons {
+            assets.extend(
+                season
+                    .season_assets
+                    .iter()
+                    .filter(|asset| asset.destination.is_absolute())
+                    .map(|asset| (asset.source_path.clone(), asset.destination.clone())),
+            );
+        }
+    }
+    assets
 }
 
 fn start_manual_provider_search(app: &mut AppState) -> Option<Receiver<WorkerMessage>> {
@@ -1054,7 +1207,7 @@ fn start_manual_provider_search(app: &mut AppState) -> Option<Receiver<WorkerMes
 
             Ok(values
                 .into_iter()
-                .take(10)
+                .take(6)
                 .filter_map(|(provider, value)| provider_result_from_value(&provider, value, kind))
                 .collect::<Vec<_>>())
         });
@@ -1239,19 +1392,46 @@ fn handle_worker_message(app: &mut AppState, message: WorkerMessage) -> bool {
             }
             false
         }
-        WorkerMessage::MoveComplete { succeeded, total, elapsed, journal_path } => {
+        WorkerMessage::MoveComplete {
+            succeeded,
+            total,
+            elapsed,
+            journal_path,
+            assets_moved,
+            asset_errors,
+        } => {
             app.transfer_running = false;
             app.transfer_success_count = succeeded;
             app.transfer_progress = (total, total);
             app.last_journal_path = journal_path.clone();
+            let asset_note = if assets_moved > 0 {
+                format!("; {assets_moved} show asset(s) moved")
+            } else {
+                String::new()
+            };
             app.set_operation(
                 if app.dry_run { "Dry-run complete" } else { "Move complete" },
-                format!("{succeeded}/{total} succeeded in {}", format_duration(elapsed)),
+                format!(
+                    "{succeeded}/{total} succeeded in {}{asset_note}",
+                    format_duration(elapsed)
+                ),
             );
             app.add_log(format!(
-                "Move complete: {succeeded}/{total} succeeded in {}",
+                "Move complete: {succeeded}/{total} succeeded in {}{asset_note}",
                 format_duration(elapsed)
             ));
+            for error in &asset_errors {
+                app.add_log(error.clone());
+            }
+            if !asset_errors.is_empty() {
+                app.set_operation(
+                    "Move complete with asset errors",
+                    format!(
+                        "{succeeded}/{total} succeeded; {} show asset error(s)",
+                        asset_errors.len()
+                    ),
+                );
+            }
             if let Some(path) = journal_path {
                 app.add_log(format!("Move journal: {path}"));
             }
@@ -1389,6 +1569,12 @@ fn pattern_matches(pattern: &str, name: &str) -> bool {
 }
 
 fn remove_empty_directories(directory: &camino::Utf8Path, stop_at: &camino::Utf8Path) -> usize {
+    // Never climb without a configured source root; an empty `stop_at` would make
+    // every ancestor look "inside" the source tree.
+    if stop_at.as_str().is_empty() {
+        return 0;
+    }
+
     let mut count = 0;
     let mut current = directory.to_path_buf();
 
@@ -1728,5 +1914,77 @@ mod tests {
             &app.manual_edit.as_ref().expect("overlay open").target,
             ManualEditTarget::Scanned { scan_index } if *scan_index == 1
         ));
+    }
+}
+
+#[cfg(test)]
+mod show_asset_tests {
+    use super::show_assets_for_moved_shows;
+    use camino::Utf8PathBuf;
+    use rosey_core::{
+        IdentifiedEpisode, MediaItem, MediaKind, Score, ShowAsset, ShowAssetKind, TvSeason, TvShow,
+    };
+    use std::collections::HashSet;
+
+    fn test_show(source: &str) -> TvShow {
+        let source = Utf8PathBuf::from(source);
+        let episode = IdentifiedEpisode {
+            item: MediaItem {
+                kind: MediaKind::Episode,
+                source_path: source.clone(),
+                title: Some("Show".into()),
+                year: Some(2020),
+                season: Some(1),
+                episodes: vec![1],
+                part: None,
+                date: None,
+                sidecars: Vec::new(),
+                nfo: Default::default(),
+            },
+            score: Score { confidence: 50, reasons: Vec::new() },
+            destination: Utf8PathBuf::from("/tv/Show/Season 01/S01E01.mkv"),
+        };
+
+        TvShow {
+            title: "Show".into(),
+            year: Some(2020),
+            tmdb_id: None,
+            tvdb_id: None,
+            imdb_id: None,
+            source_root: Utf8PathBuf::from("/source/Show"),
+            seasons: vec![TvSeason {
+                season_number: 1,
+                episodes: vec![episode],
+                season_assets: Vec::new(),
+            }],
+            show_assets: vec![
+                ShowAsset {
+                    source_path: Utf8PathBuf::from("/source/Show/poster.jpg"),
+                    asset_kind: ShowAssetKind::Poster,
+                    destination: Utf8PathBuf::from("/tv/Show/poster.jpg"),
+                },
+                ShowAsset {
+                    source_path: Utf8PathBuf::from("/source/Show/banner.jpg"),
+                    asset_kind: ShowAssetKind::Banner,
+                    destination: Utf8PathBuf::from("Show/banner.jpg"),
+                },
+            ],
+            confidence: 50,
+            reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn show_assets_move_only_after_every_episode_moved() {
+        let show = test_show("/source/Show/Season 01/S01E01.mkv");
+        let mut moved = HashSet::new();
+
+        assert!(show_assets_for_moved_shows(std::slice::from_ref(&show), &moved).is_empty());
+
+        moved.insert(Utf8PathBuf::from("/source/Show/Season 01/S01E01.mkv"));
+        let assets = show_assets_for_moved_shows(&[show], &moved);
+
+        assert_eq!(assets.len(), 1, "relative destinations must not be moved");
+        assert_eq!(assets[0].1, Utf8PathBuf::from("/tv/Show/poster.jpg"));
     }
 }

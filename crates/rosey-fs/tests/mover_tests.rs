@@ -16,6 +16,7 @@ fn media_path(dir: &std::path::Path, name: &str) -> camino::Utf8PathBuf {
 // same_volume
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg(unix)]
 #[test]
 fn same_volume_detects_same_device() {
     let tmp = tempfile::tempdir().unwrap();
@@ -364,31 +365,76 @@ fn move_with_sidecars_dry_run() {
 }
 
 #[test]
-fn move_with_sidecars_rollback_on_sidecar_failure() {
+fn move_with_sidecars_rolls_back_without_losing_source_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let source_dir = dir.join("source");
+    let dest_dir = dir.join("dest");
+    fs::create_dir_all(&source_dir).unwrap();
+
+    let main = media_path(&source_dir, "movie.mkv");
+    fs::write(&main, "precious video").unwrap();
+    let sidecar = media_path(&source_dir, "movie.srt");
+    fs::write(&sidecar, "subtitle text").unwrap();
+
+    // A directory at the sidecar destination makes the sidecar rename fail *after*
+    // the primary file has already been moved. Rollback must restore every source
+    // file instead of deleting the only surviving copy.
+    let dest = media_path(&dest_dir, "Movie").join("movie.mkv");
+    fs::create_dir_all(dest.parent().unwrap().join("movie.srt")).unwrap();
+
+    let item = MediaItem {
+        kind: rosey_core::MediaKind::Movie,
+        source_path: main.clone(),
+        title: Some("Movie".into()),
+        sidecars: vec![sidecar.clone()],
+        ..MediaItem::unknown(main.clone())
+    };
+
+    let result = move_with_sidecars(&item, &dest, ConflictPolicy::Replace, false);
+
+    assert!(!result.success);
+    assert!(result.rollback_performed, "rollback should have been attempted");
+    assert_eq!(fs::read_to_string(&main).unwrap(), "precious video");
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), "subtitle text");
+    assert!(!dest.exists(), "rollback should move the primary file back to its source");
+}
+
+#[test]
+fn move_file_rejects_source_equal_to_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let file = media_path(dir, "movie.mkv");
+    fs::write(&file, "video").unwrap();
+
+    let error = move_file_transactional(&file, &file, ConflictPolicy::Skip, false).unwrap_err();
+
+    assert!(matches!(error, MoveError::SameSourceAndDestination(_)));
+    assert!(file.exists());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "video");
+}
+
+#[test]
+fn move_with_sidecars_dry_run_does_not_create_destination_directories() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
     let source_dir = dir.join("source");
     fs::create_dir_all(&source_dir).unwrap();
-
     let main = media_path(&source_dir, "movie.mkv");
     fs::write(&main, "video").unwrap();
 
-    let _item = MediaItem::unknown(main.clone());
+    let dest = media_path(dir, "dest").join("Movie").join("movie.mkv");
+    let item = MediaItem::unknown(main.clone());
 
-    // Destination with read-only parent to force sidecar failure
-    let dest = media_path(dir, "dest").join("movie.mkv");
+    let result = move_with_sidecars(&item, &dest, ConflictPolicy::Skip, true);
 
-    // First, move the main file successfully
-    let _ = move_file_transactional(&main, &dest, ConflictPolicy::Skip, false);
-
-    // Now attempt move_with_sidecars where sidecars don't exist (should succeed)
-    let item2 = MediaItem::unknown(main.clone());
-
-    // Since main was already moved, this will fail at main file step
-    let result = move_with_sidecars(&item2, &dest, ConflictPolicy::Skip, false);
-
-    assert!(!result.success);
+    assert!(result.success);
+    assert!(main.exists());
+    assert!(!dest.exists());
+    assert!(!dest.parent().unwrap().exists(), "dry-run must not create target directories");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

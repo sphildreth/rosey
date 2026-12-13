@@ -10,15 +10,15 @@ use rosey_core::{
     PersonReference, Planner, RoseyConfig, Score, TvShow,
 };
 use rosey_fs::{
-    format_bytes, index_movie_library, move_show, move_with_sidecars, MovieLibraryIndexOptions,
-    Scanner,
+    format_bytes, index_movie_library, move_show_journaled, move_with_sidecars_journaled,
+    MovieLibraryIndexOptions, OperationJournal, Scanner,
 };
-use rosey_metadata::{BatchIdentifier, ProviderManager};
+use rosey_metadata::{BatchIdentifier, ProviderCache, ProviderManager};
 use serde::Serialize;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
-#[command(name = "rosey")]
+#[command(name = "rosey", version)]
 #[command(about = "Rosey media organizer CLI")]
 struct Cli {
     #[command(subcommand)]
@@ -46,6 +46,13 @@ enum Commands {
         json: bool,
     },
 
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+
     MissingByPerson {
         person: String,
         #[arg(long)]
@@ -64,7 +71,7 @@ enum Commands {
         movies_target: Option<Utf8PathBuf>,
         #[arg(long)]
         tv_target: Option<Utf8PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_dry_run")]
         dry_run: bool,
         #[arg(long)]
         no_dry_run: bool,
@@ -80,6 +87,16 @@ enum Commands {
         save_config: bool,
         #[arg(long)]
         group_shows: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheAction {
+    Stats,
+    Clear {
+        /// Only remove entries whose TTL has expired.
+        #[arg(long)]
+        expired_only: bool,
     },
 }
 
@@ -111,6 +128,10 @@ struct IdentifyOutput {
     part: Option<u16>,
     date: Option<String>,
     tmdb_id: Option<String>,
+    /// Path-embedded TMDB ID that has not been confirmed by a provider lookup.
+    path_tmdb_id: Option<String>,
+    /// Path-embedded IMDb ID that has not been confirmed by a provider lookup.
+    path_imdb_id: Option<String>,
     nfo_path: Option<Utf8PathBuf>,
 }
 
@@ -127,9 +148,11 @@ struct RunOutput {
     yellow: Vec<RunResultItem>,
     red: Vec<RunResultItem>,
     needs_review: Vec<RunResultItem>,
+    tv_shows: Vec<TvShow>,
     dry_run: bool,
     moved: usize,
     errors: Vec<String>,
+    journal_path: Option<Utf8PathBuf>,
 }
 
 #[tokio::main]
@@ -183,6 +206,10 @@ async fn main() -> Result<()> {
         }
 
         Commands::Identify { path, json } => {
+            if !path.exists() {
+                eprintln!("Error: Path does not exist: {path}");
+                std::process::exit(1);
+            }
             tracing::info!(path = %path, json, "cli identify started");
             let ident =
                 BatchIdentifier::new(&config).identify(&path, IdentifyOptions::default()).await;
@@ -211,6 +238,8 @@ async fn main() -> Result<()> {
                 part: item.part,
                 date: item.date,
                 tmdb_id: item.nfo.get("tmdbid").cloned().flatten(),
+                path_tmdb_id: item.nfo.get("path_tmdbid").cloned().flatten(),
+                path_imdb_id: item.nfo.get("path_imdbid").cloned().flatten(),
                 nfo_path,
             };
 
@@ -238,6 +267,59 @@ async fn main() -> Result<()> {
 
             if report.errors() > 0 {
                 std::process::exit(1);
+            }
+        }
+
+        Commands::Cache { action, json } => {
+            let cache = ProviderCache::open(metadata_cache_dir(), config.providers.cache_ttl_days)?;
+            match action {
+                CacheAction::Stats => {
+                    let stats = cache.stats()?;
+                    tracing::info!(
+                        total = stats.total,
+                        expired = stats.expired,
+                        "cli cache stats complete"
+                    );
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "total": stats.total,
+                                "expired": stats.expired,
+                                "path": metadata_cache_dir(),
+                            }))?
+                        );
+                    } else {
+                        println!("Provider cache: {}", metadata_cache_dir().display());
+                        println!("Entries: {}", stats.total);
+                        println!("Expired: {}", stats.expired);
+                    }
+                }
+                CacheAction::Clear { expired_only } => {
+                    let removed = if expired_only {
+                        cache.clear_expired()?
+                    } else {
+                        let stats = cache.stats()?;
+                        cache.clear_all()?;
+                        stats.total
+                    };
+                    tracing::info!(removed, expired_only, "cli cache clear complete");
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "removed": removed,
+                                "expired_only": expired_only,
+                                "path": metadata_cache_dir(),
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Removed {removed} cache entr{}",
+                            if removed == 1 { "y" } else { "ies" }
+                        );
+                    }
+                }
             }
         }
 
@@ -336,11 +418,21 @@ async fn main() -> Result<()> {
             };
             let movies_target = movies_target.or_else(|| optional_path(&config.paths.movies));
             let tv_target = tv_target.or_else(|| optional_path(&config.paths.tv));
+            if group_shows && tv_target.is_none() {
+                eprintln!("Error: --group-shows requires --tv-target or paths.tv in config.");
+                std::process::exit(2);
+            }
             let actually_dry_run = resolve_dry_run(&config, dry_run, no_dry_run);
             let max_workers = resolve_max_workers(max_workers, &config);
             let confidence = resolve_confidence(confidence, &config);
             let conflict_policy =
                 resolve_conflict_policy(conflict_policy, &config.behavior.conflict_policy);
+
+            if !source.exists() {
+                tracing::error!(source = %source, "cli run source path does not exist");
+                eprintln!("Error: Source directory does not exist: {source}");
+                std::process::exit(1);
+            }
 
             if save_config {
                 let config_to_save = apply_cli_paths_to_config(
@@ -350,12 +442,6 @@ async fn main() -> Result<()> {
                     tv_target_cli.as_ref(),
                 );
                 save_rosey_config(&config_to_save)?;
-            }
-
-            if !source.exists() {
-                tracing::error!(source = %source, "cli run source path does not exist");
-                eprintln!("Error: Source directory does not exist: {source}");
-                std::process::exit(1);
             }
 
             tracing::info!(
@@ -379,7 +465,22 @@ async fn main() -> Result<()> {
 
             if video_files.is_empty() {
                 tracing::info!(source = %source, "cli run found no video files");
-                println!("No video files found in {source}");
+                if json {
+                    let output = RunOutput {
+                        green: Vec::new(),
+                        yellow: Vec::new(),
+                        red: Vec::new(),
+                        needs_review: Vec::new(),
+                        tv_shows: Vec::new(),
+                        dry_run: actually_dry_run,
+                        moved: 0,
+                        errors: Vec::new(),
+                        journal_path: None,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&output)?);
+                } else {
+                    println!("No video files found in {source}");
+                }
                 return Ok(());
             }
 
@@ -444,119 +545,48 @@ async fn main() -> Result<()> {
             let (green, yellow, red) =
                 partition_by_confidence(&results, &config.identification.confidence_thresholds);
 
-            if json {
-                let output = RunOutput {
-                    green: green.clone(),
-                    yellow: yellow.clone(),
-                    red: red.clone(),
-                    needs_review: needs_review.clone(),
-                    dry_run: actually_dry_run,
-                    moved: 0,
-                    errors: Vec::new(),
-                };
-                println!("{}", serde_json::to_string_pretty(&output)?);
-            } else {
-                println!("Results: {} items", results.len());
-                println!("Green: {}, Yellow: {}, Red: {}", green.len(), yellow.len(), red.len());
-                println!();
-
-                for item in &results {
-                    let label = confidence_label(
-                        item.score.confidence,
-                        &config.identification.confidence_thresholds,
-                    );
-                    let info = format_item_info(&item.item);
-                    println!("[{label}] {:3}% | {info}", item.score.confidence);
-                    println!("  Source: {}", item.item.source_path);
-                    println!("  Dest:   {}", item.destination);
-                    if !item.score.reasons.is_empty() {
-                        println!("  Reasons: {}", item.score.reasons.join("; "));
-                    }
-                    println!();
-                }
-
-                if !needs_review.is_empty() {
-                    println!(
-                        "Needs review: {} item(s) below the confidence threshold",
-                        needs_review.len()
-                    );
-                    println!();
-                    for item in &needs_review {
-                        println!(
-                            "[REVIEW] {:3}% | {}",
-                            item.score.confidence,
-                            format_item_info(&item.item)
-                        );
-                        println!("  Source: {}", item.item.source_path);
-                        println!("  Suggested dest: {}", item.destination);
-                        if !item.score.reasons.is_empty() {
-                            println!("  Reasons: {}", item.score.reasons.join("; "));
-                        }
-                        println!();
-                    }
-                }
+            if !json {
+                print_run_plan(&results, &needs_review, &tv_shows, &config);
             }
 
-            if !tv_shows.is_empty() {
-                println!("TV Shows: {}", tv_shows.len());
-                for show in &tv_shows {
-                    let show_score = score_show(show);
-                    let year_str =
-                        show.year.map(|y| y.to_string()).unwrap_or_else(|| "?".to_string());
-                    let show_label = confidence_label(
-                        show_score.confidence,
-                        &config.identification.confidence_thresholds,
-                    );
-                    println!(
-                        "[{show_label}] {:3}% | {} ({}) — {} season(s), {} episode(s)",
-                        show_score.confidence,
-                        show.title,
-                        year_str,
-                        show.seasons.len(),
-                        show.total_episodes(),
-                    );
-                    if !show_score.reasons.is_empty() {
-                        println!("  Reasons: {}", show_score.reasons.join("; "));
-                    }
-                    for season in &show.seasons {
-                        println!(
-                            "  Season {:02}: {} episode(s)",
-                            season.season_number,
-                            season.episodes.len(),
-                        );
-                        for ep in &season.episodes {
-                            println!("    {} -> {}", ep.item.source_path, ep.destination);
-                        }
-                    }
-                    if !show.show_assets.is_empty() {
-                        println!("  Show assets: {} file(s)", show.show_assets.len());
-                        for asset in &show.show_assets {
-                            println!(
-                                "    {:?}: {} -> {}",
-                                asset.asset_kind, asset.source_path, asset.destination
-                            );
-                        }
-                    }
-                    println!();
-                }
-            }
+            let mut moved = 0usize;
+            let mut errors: Vec<String> = Vec::new();
+            let mut journal_path: Option<Utf8PathBuf> = None;
 
             if actually_dry_run {
                 tracing::info!(planned = results.len(), "cli run dry-run complete");
-                println!("DRY-RUN mode — no files were moved");
+                if !json {
+                    println!("DRY-RUN mode — no files were moved");
+                }
             } else {
-                let mut moved = 0;
-                let mut errors: Vec<String> = Vec::new();
+                let journal = OperationJournal::create_temp("rosey_move").ok();
+                journal_path = journal.as_ref().map(|journal| journal.path().to_path_buf());
+                if let Some(path) = &journal_path {
+                    tracing::info!(journal = %path, "cli run journal ready");
+                }
 
                 for result in &results {
                     if group_shows && matches!(result.item.kind, MediaKind::Episode) {
                         continue;
                     }
-                    let move_result = move_with_sidecars(
+                    if result.item.source_path == result.destination {
+                        let message = format!(
+                            "Refusing to move {}: destination equals source (configure a target root)",
+                            result.item.source_path
+                        );
+                        if !json {
+                            eprintln!("Move error: {message}");
+                        }
+                        errors.push(message);
+                        continue;
+                    }
+
+                    let move_result = move_with_sidecars_journaled(
                         &result.item,
                         &result.destination,
                         conflict_policy,
                         false,
+                        journal.as_ref(),
                     );
                     tracing::debug!(
                         source = %result.item.source_path,
@@ -571,8 +601,23 @@ async fn main() -> Result<()> {
                     );
 
                     if move_result.success {
-                        moved += 1;
-                        println!("Moved: {}", result.destination);
+                        let changed = !move_result.moved.is_empty()
+                            || !move_result.replaced.is_empty()
+                            || !move_result.kept_both.is_empty();
+                        if changed {
+                            moved += 1;
+                            if !json {
+                                let effective = move_result
+                                    .moved
+                                    .first()
+                                    .or_else(|| move_result.kept_both.first())
+                                    .or_else(|| move_result.replaced.first())
+                                    .unwrap_or(&result.destination);
+                                println!("Moved: {effective}");
+                            }
+                        } else if !json {
+                            println!("Skipped: {}", result.destination);
+                        }
                     } else {
                         for err in &move_result.errors {
                             eprintln!("Move error: {err}");
@@ -581,26 +626,40 @@ async fn main() -> Result<()> {
                     }
                 }
 
-                if !tv_shows.is_empty() && !actually_dry_run {
+                if !tv_shows.is_empty() {
                     let planner = Planner {
                         movies_root: movies_target.clone().unwrap_or_default(),
                         tv_root: tv_target.clone().unwrap_or_default(),
                     };
                     for show in &tv_shows {
-                        let show_result = move_show(show, &planner, conflict_policy, false);
+                        let show_result = move_show_journaled(
+                            show,
+                            &planner,
+                            conflict_policy,
+                            false,
+                            journal.as_ref(),
+                        );
+                        let show_moved = show_result
+                            .episode_results
+                            .iter()
+                            .filter(|episode| episode.move_result.success)
+                            .count();
+                        moved += show_moved;
                         tracing::debug!(
                             show_title = %show.title,
-                            moved = show_result.total_moved,
+                            moved = show_moved,
                             errors = show_result.total_errors,
                             "cli run move_show result"
                         );
-                        if show_result.success {
-                            println!(
-                                "Moved show: {} ({}) — {} files",
-                                show.title,
-                                show.year.map(|y| y.to_string()).unwrap_or_default(),
-                                show_result.total_moved,
-                            );
+                        if show_result.errors.is_empty() {
+                            if !json {
+                                println!(
+                                    "Moved show: {} ({}) — {} episode(s)",
+                                    show.title,
+                                    show.year.map(|y| y.to_string()).unwrap_or_default(),
+                                    show_moved,
+                                );
+                            }
                         } else {
                             eprintln!(
                                 "Move errors for show {}: {} errors",
@@ -609,21 +668,39 @@ async fn main() -> Result<()> {
                             for err in &show_result.errors {
                                 eprintln!("  {err}");
                             }
+                            errors.extend(show_result.errors.clone());
                         }
                     }
                 }
 
-                println!(
-                    "Move summary: {moved}/{} succeeded; {} errors",
-                    results.len(),
-                    errors.len()
-                );
-                tracing::info!(
-                    moved,
-                    planned = results.len(),
-                    errors = errors.len(),
-                    "cli run move complete"
-                );
+                if let Some(journal) = journal {
+                    journal.close();
+                }
+            }
+
+            let output = RunOutput {
+                green,
+                yellow,
+                red,
+                needs_review,
+                tv_shows,
+                dry_run: actually_dry_run,
+                moved,
+                errors: errors.clone(),
+                journal_path,
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            } else {
+                println!("Move summary: {moved} item(s) moved; {} error(s)", errors.len());
+                if let Some(path) = &output.journal_path {
+                    println!("Journal: {path}");
+                }
+            }
+
+            if !errors.is_empty() {
+                tracing::error!(errors = errors.len(), "cli run finished with move errors");
+                std::process::exit(1);
             }
         }
     }
@@ -680,8 +757,8 @@ fn resolve_max_workers(value: Option<usize>, config: &RoseyConfig) -> usize {
     value.unwrap_or(config.scanning.concurrency_local)
 }
 
-fn resolve_confidence(value: Option<u8>, _config: &RoseyConfig) -> u8 {
-    value.unwrap_or(0)
+fn resolve_confidence(value: Option<u8>, config: &RoseyConfig) -> u8 {
+    value.unwrap_or(config.identification.confidence_thresholds.yellow)
 }
 
 fn resolve_conflict_policy(
@@ -763,6 +840,89 @@ fn metadata_cache_dir() -> PathBuf {
         .parent()
         .map(|path| path.join("cache"))
         .unwrap_or_else(|| PathBuf::from(".").join("cache"))
+}
+
+fn print_run_plan(
+    results: &[RunResultItem],
+    needs_review: &[RunResultItem],
+    tv_shows: &[TvShow],
+    config: &RoseyConfig,
+) {
+    println!("Results: {} items", results.len());
+    let (green, yellow, red) =
+        partition_by_confidence(results, &config.identification.confidence_thresholds);
+    println!("Green: {}, Yellow: {}, Red: {}", green.len(), yellow.len(), red.len());
+    println!();
+
+    for item in results {
+        let label =
+            confidence_label(item.score.confidence, &config.identification.confidence_thresholds);
+        let info = format_item_info(&item.item);
+        println!("[{label}] {:3}% | {info}", item.score.confidence);
+        println!("  Source: {}", item.item.source_path);
+        println!("  Dest:   {}", item.destination);
+        if !item.score.reasons.is_empty() {
+            println!("  Reasons: {}", item.score.reasons.join("; "));
+        }
+        println!();
+    }
+
+    if !needs_review.is_empty() {
+        println!("Needs review: {} item(s) below the confidence threshold", needs_review.len());
+        println!();
+        for item in needs_review {
+            println!("[REVIEW] {:3}% | {}", item.score.confidence, format_item_info(&item.item));
+            println!("  Source: {}", item.item.source_path);
+            println!("  Suggested dest: {}", item.destination);
+            if !item.score.reasons.is_empty() {
+                println!("  Reasons: {}", item.score.reasons.join("; "));
+            }
+            println!();
+        }
+    }
+
+    if !tv_shows.is_empty() {
+        println!("TV Shows: {}", tv_shows.len());
+        for show in tv_shows {
+            let show_score = score_show(show);
+            let year_str = show.year.map(|y| y.to_string()).unwrap_or_else(|| "?".to_string());
+            let show_label = confidence_label(
+                show_score.confidence,
+                &config.identification.confidence_thresholds,
+            );
+            println!(
+                "[{show_label}] {:3}% | {} ({}) — {} season(s), {} episode(s)",
+                show_score.confidence,
+                show.title,
+                year_str,
+                show.seasons.len(),
+                show.total_episodes(),
+            );
+            if !show_score.reasons.is_empty() {
+                println!("  Reasons: {}", show_score.reasons.join("; "));
+            }
+            for season in &show.seasons {
+                println!(
+                    "  Season {:02}: {} episode(s)",
+                    season.season_number,
+                    season.episodes.len(),
+                );
+                for ep in &season.episodes {
+                    println!("    {} -> {}", ep.item.source_path, ep.destination);
+                }
+            }
+            if !show.show_assets.is_empty() {
+                println!("  Show assets: {} file(s)", show.show_assets.len());
+                for asset in &show.show_assets {
+                    println!(
+                        "    {:?}: {} -> {}",
+                        asset.asset_kind, asset.source_path, asset.destination
+                    );
+                }
+            }
+            println!();
+        }
+    }
 }
 
 fn print_missing_person_movies(report: &MissingPersonMoviesReport, include_owned: bool) {
@@ -880,7 +1040,7 @@ mod tests {
         );
         assert!(resolve_dry_run(&config, false, false));
         assert_eq!(resolve_max_workers(None, &config), 12);
-        assert_eq!(resolve_confidence(None, &config), 0);
+        assert_eq!(resolve_confidence(None, &config), 40);
         assert_eq!(
             resolve_conflict_policy(None, &config.behavior.conflict_policy),
             ConflictPolicy::Replace

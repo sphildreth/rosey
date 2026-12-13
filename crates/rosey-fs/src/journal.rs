@@ -77,8 +77,8 @@ impl OperationJournal {
     pub fn create_temp(prefix: &str) -> Result<Self, std::io::Error> {
         let dir = std::env::temp_dir();
         let path = Utf8PathBuf::from_path_buf(dir).unwrap_or_else(|_| Utf8PathBuf::from(""));
-        let timestamp = now_secs();
-        let filename = format!("{prefix}_{timestamp}.journal");
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let filename = format!("{prefix}_{}_{timestamp}.journal", std::process::id());
         let full_path = path.join(filename);
 
         let file = OpenOptions::new().write(true).create_new(true).open(full_path.as_std_path())?;
@@ -96,6 +96,9 @@ impl OperationJournal {
                 let line = serde_json::to_string(entry).unwrap_or_default();
                 let _ = writeln!(file, "{line}");
                 let _ = file.flush();
+                // Best-effort durability: make crash-visible entries durable when the
+                // platform supports it. Journaling must never abort a move.
+                let _ = file.sync_data();
             }
         }
     }

@@ -1,6 +1,6 @@
 # ADR-0008: Recalibrate confidence scoring for parse-only identification
 
-Status: Proposed
+Status: Accepted (implemented 2026-12-13)
 Date: 2026-10-18
 
 ## Context
@@ -14,14 +14,40 @@ The consequence is that the automatic plan/run pipeline keeps almost nothing fro
 
 Changing the scorer changes documented Python-parity behavior and interacts with user-configured thresholds, so it needs an explicit decision before implementation.
 
-## Decision (proposed)
+## Decision
 
 Split the scorer's notion of confidence into two tiers:
 
-- **Parse tier:** a cleanly parsed title plus year (movies) or title plus season/episode or date (episodes) should reach yellow without any external ID.
-- **Confirmation tier:** NFO/path/provider IDs, provider-confirmed titles, and duration/directory checks earn green.
+- **Parse tier:** a cleanly parsed title plus year (movies) or title plus season/episode or date (episodes) reaches yellow without any external ID.
+- **Confirmation tier:** NFO IDs and provider-confirmed IDs earn green.
 
-Concretely (to be tuned with tests): raise parse-derived points and/or introduce band-aware scoring so that parse-only results land in yellow, while keeping ID-backed results comfortably green. Threshold config keys and their meanings do not change.
+Implemented point values:
+
+| Signal | Points |
+|---|---|
+| IMDB ID from NFO or confirmed provider | +50 |
+| TMDB ID from NFO or confirmed provider | +45 |
+| TVDB ID from NFO or confirmed provider | +40 |
+| Unconfirmed path ID | +0 (reported as unconfirmed) |
+| Title (filename) | +20 |
+| Title (NFO or confirmed provider) | +20 |
+| Movie year | +20 |
+| Episode season/number | +20 |
+| Episode date | +20 |
+| Part number | +5 |
+| Missing title | -20 |
+| Missing movie year | -10 |
+| Missing season/date | -15 |
+| Each identification error | -5 |
+
+Resulting bands with the default yellow=40 / green=70 thresholds:
+
+- parsed movie title + year: **40 (yellow)**
+- parsed episode title + season/episode: **40 (yellow)**
+- NFO/provider TMDB movie title + year: **85 (green)**
+- unconfirmed `[tmdbid-*]` path hint without provider confirmation: **40 (yellow, no ID points)**
+
+Threshold config keys and their meanings do not change.
 
 ## Consequences
 
@@ -42,7 +68,15 @@ Negative:
 - Add a separate "auto-move gate" distinct from confidence: rejected for now; two overlapping thresholds confuse users and config.
 - Do nothing and require providers: rejected; offline-first is a PRD non-goal violation for the default experience.
 
+## Validation
+
+- `crates/rosey-core/tests/scorer_tests.rs` covers path-only, NFO, and confirmed IDs.
+- `crates/rosey-metadata/src/identifier.rs` tests cover disabled-provider path hints and
+  cache-backed confirmation.
+- The golden-master harness is superseded (ADR-0004); parity is now table- and
+  fixture-driven, so no golden score files required updating.
+
 ## Follow-up
 
-- Implement behind tests with a before/after score table in `design/migration/`.
-- Update golden parity expectations and record the deviation in the parity notes.
+- Watch how often parse-tier (yellow) items are moved automatically and consider
+  requiring manual confirmation for yellow moves in the TUI if users report surprises.

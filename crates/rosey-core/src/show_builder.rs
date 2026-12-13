@@ -2,7 +2,7 @@ use camino::Utf8PathBuf;
 use std::collections::BTreeMap;
 
 use crate::models::{IdentifiedEpisode, MediaItem, MediaKind, Score, TvSeason, TvShow};
-use crate::patterns::{extract_imdb_id_from_path, extract_tmdb_id_from_path};
+use crate::patterns::extract_season_from_folder;
 use crate::planner::Planner;
 
 pub fn build_tv_shows(items: &[(MediaItem, Score)], planner: &Planner) -> Vec<TvShow> {
@@ -92,28 +92,8 @@ fn build_single_show(
 
     let source_root = source_root.unwrap_or_else(|| Utf8PathBuf::from("/unknown"));
 
-    if tmdb_id.is_none() {
-        tmdb_id = extract_tmdb_id_from_path(source_root.as_str());
-        if tmdb_id.is_none() {
-            for (item, _score) in episodes {
-                if let Some(id) = extract_tmdb_id_from_path(item.source_path.as_str()) {
-                    tmdb_id = Some(id);
-                    break;
-                }
-            }
-        }
-    }
-    if imdb_id.is_none() {
-        imdb_id = extract_imdb_id_from_path(source_root.as_str());
-        if imdb_id.is_none() {
-            for (item, _score) in episodes {
-                if let Some(id) = extract_imdb_id_from_path(item.source_path.as_str()) {
-                    imdb_id = Some(id);
-                    break;
-                }
-            }
-        }
-    }
+    // IDs come only from confirmed item metadata (NFO or provider lookup). Path tags
+    // are hints and live under `path_tmdbid`/`path_imdbid` until confirmation.
 
     let mut seasons = Vec::new();
     for (season_num, season_episodes) in &season_map {
@@ -170,15 +150,23 @@ fn build_single_show(
 }
 
 fn derive_show_root(episode_parent: &camino::Utf8Path) -> Option<Utf8PathBuf> {
-    if episode_parent.is_dir() {
+    if !episode_parent.is_dir() {
+        return None;
+    }
+
+    // Only ascend when the episode lives in a season folder. For a flat layout such as
+    // `Show/Episode.mkv`, the episode directory *is* the show directory; ascending
+    // would scan the whole source root and attribute sibling assets to this show.
+    let is_season_dir = episode_parent.file_name().and_then(extract_season_from_folder).is_some();
+    if is_season_dir {
         if let Some(show_dir) = episode_parent.parent() {
             if show_dir.is_dir() {
                 return Some(show_dir.to_path_buf());
             }
         }
-        return Some(episode_parent.to_path_buf());
     }
-    None
+
+    Some(episode_parent.to_path_buf())
 }
 
 fn compute_show_confidence(episodes: &[(MediaItem, Score)]) -> u8 {
@@ -244,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn build_tv_show_extracts_tmdb_id_from_source_root() {
+    fn build_tv_show_ignores_unconfirmed_path_tmdb_id() {
         use crate::planner::Planner;
         use crate::scorer::score_identification;
         use camino::Utf8PathBuf;
@@ -254,19 +242,20 @@ mod tests {
         let mut ep = make_episode("Breaking Bad", Some(2008), 1, 1);
         ep.source_path =
             Utf8PathBuf::from("/source/Breaking Bad (2008) [tmdbid-1396]/Season 01/S01E01.mkv");
+        ep.nfo.insert("path_tmdbid".into(), Some("1396".into()));
+        ep.nfo.insert("_id_source".into(), Some("path".into()));
 
-        let items: Vec<(MediaItem, crate::models::Score)> =
-            vec![(ep, score_identification(&make_episode("Breaking Bad", Some(2008), 1, 1)))];
+        let score = score_identification(&ep);
+        let items: Vec<(MediaItem, crate::models::Score)> = vec![(ep, score)];
 
         let shows = super::build_tv_shows(&items, &planner);
 
         assert_eq!(shows.len(), 1);
-        let show = &shows[0];
-        assert_eq!(show.tmdb_id.as_deref(), Some("1396"));
+        assert!(shows[0].tmdb_id.is_none(), "unconfirmed path tags must not become show metadata");
     }
 
     #[test]
-    fn build_tv_show_extracts_imdb_id_from_source_root() {
+    fn build_tv_show_uses_confirmed_tmdb_id() {
         use crate::planner::Planner;
         use crate::scorer::score_identification;
         use camino::Utf8PathBuf;
@@ -274,18 +263,19 @@ mod tests {
         let planner = Planner { movies_root: "".into(), tv_root: "/tv".into() };
 
         let mut ep = make_episode("Breaking Bad", Some(2008), 1, 1);
-        ep.source_path = Utf8PathBuf::from(
-            "/source/Breaking Bad (2008) [imdbid-tt0903747]/Season 01/S01E01.mkv",
-        );
+        ep.source_path = Utf8PathBuf::from("/source/Breaking Bad (2008)/Season 01/S01E01.mkv");
+        ep.nfo.insert("tmdbid".into(), Some("1396".into()));
+        ep.nfo.insert("_source".into(), Some("identification".into()));
+        ep.nfo.insert("imdbid".into(), Some("tt0903747".into()));
 
-        let items: Vec<(MediaItem, crate::models::Score)> =
-            vec![(ep, score_identification(&make_episode("Breaking Bad", Some(2008), 1, 1)))];
+        let score = score_identification(&ep);
+        let items: Vec<(MediaItem, crate::models::Score)> = vec![(ep, score)];
 
         let shows = super::build_tv_shows(&items, &planner);
 
         assert_eq!(shows.len(), 1);
-        let show = &shows[0];
-        assert_eq!(show.imdb_id.as_deref(), Some("tt0903747"));
+        assert_eq!(shows[0].tmdb_id.as_deref(), Some("1396"));
+        assert_eq!(shows[0].imdb_id.as_deref(), Some("tt0903747"));
     }
 
     #[test]
@@ -359,5 +349,35 @@ mod tests {
                 ep.destination
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod show_root_tests {
+    use super::derive_show_root;
+    use camino::{Utf8Path, Utf8PathBuf};
+    use std::fs;
+
+    #[test]
+    fn derive_show_root_keeps_flat_show_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let show_dir = tmp.path().join("Show");
+        fs::create_dir_all(&show_dir).unwrap();
+        let show_dir = Utf8PathBuf::from_path_buf(show_dir).unwrap();
+
+        assert_eq!(derive_show_root(&show_dir), Some(show_dir.clone()));
+    }
+
+    #[test]
+    fn derive_show_root_ascends_from_season_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let show_dir = tmp.path().join("Show");
+        let season_dir = show_dir.join("Season 01");
+        fs::create_dir_all(&season_dir).unwrap();
+        let show_dir = Utf8PathBuf::from_path_buf(show_dir).unwrap();
+        let season_dir = Utf8PathBuf::from_path_buf(season_dir).unwrap();
+        let _: &Utf8Path = &season_dir;
+
+        assert_eq!(derive_show_root(&season_dir), Some(show_dir));
     }
 }

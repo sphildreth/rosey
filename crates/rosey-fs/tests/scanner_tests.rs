@@ -204,3 +204,16 @@ fn scanner_file_sizes() {
         }
     }
 }
+
+#[test]
+fn scans_shared_media_tree_fixture() {
+    let root = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/media_tree_001");
+
+    let results = scan(&root, ScanOptions::default());
+    let videos: Vec<_> = results.iter().filter(|result| result.is_video).collect();
+
+    assert_eq!(videos.len(), 9, "fixture media tree should contain nine videos");
+    assert!(videos.iter().any(|result| result.path.as_str().contains("[tmdbid-680]")));
+    assert!(results.iter().all(|result| result.error.is_none()));
+}

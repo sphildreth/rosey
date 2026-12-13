@@ -26,7 +26,11 @@ fn path_tmdb_id_extracts_from_directory_name() {
     );
 
     assert_eq!(result.item.kind, MediaKind::Movie);
-    assert_eq!(result.item.nfo.get("tmdbid").and_then(|id| id.as_deref()), Some("603"));
+    assert_eq!(result.item.nfo.get("path_tmdbid").and_then(|id| id.as_deref()), Some("603"));
+    assert!(
+        !result.item.nfo.contains_key("tmdbid"),
+        "unconfirmed path ID must not be exposed as trusted metadata"
+    );
     assert!(result.reasons.iter().any(|r| r.contains("TMDB ID from directory name")));
 }
 
@@ -39,7 +43,8 @@ fn path_imdb_id_extracts_from_directory_name() {
         &config,
     );
 
-    assert_eq!(result.item.nfo.get("imdbid").and_then(|id| id.as_deref()), Some("tt0903747"));
+    assert_eq!(result.item.nfo.get("path_imdbid").and_then(|id| id.as_deref()), Some("tt0903747"));
+    assert!(!result.item.nfo.contains_key("imdbid"));
 }
 
 #[test]

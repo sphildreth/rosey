@@ -1,4 +1,4 @@
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use rosey_core::{
     config_path, extract_tmdb_id_from_path, identify_file_with_options, IdentificationResult,
     IdentifyOptions, MediaKind, RoseyConfig,
@@ -393,9 +393,6 @@ fn year_from_date(date: &str) -> Option<u16> {
     date.get(0..4)?.parse().ok()
 }
 
-#[allow(dead_code)]
-fn _assert_utf8_pathbuf_send(_: Utf8PathBuf) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,6 +437,10 @@ mod tests {
         EnvVarGuard { key, previous }
     }
 
+    fn tmdb_scope(key: &str) -> String {
+        format!("en-US|US|{key}")
+    }
+
     fn provider_enabled_config() -> RoseyConfig {
         let mut config = RoseyConfig::default();
         config.identification.use_online_providers = true;
@@ -467,8 +468,20 @@ mod tests {
 
         assert_eq!(result.item.kind, MediaKind::Movie);
         assert_eq!(result.item.title.as_deref(), Some("The Matrix"));
-        assert_eq!(result.item.nfo.get("tmdbid").and_then(|id| id.as_deref()), Some("603"));
+        assert_eq!(result.item.nfo.get("path_tmdbid").and_then(|id| id.as_deref()), Some("603"));
+        assert!(
+            !result.item.nfo.contains_key("tmdbid"),
+            "providers are disabled, so the path tag must stay unconfirmed"
+        );
+        assert_eq!(
+            result.item.nfo.get("_id_source").and_then(|source| source.as_deref()),
+            Some("path")
+        );
         assert!(result.reasons.iter().any(|r| r.contains("TMDB ID from directory name")));
+        // Providers are disabled, so the path tag is unconfirmed and must not score
+        // highly enough to auto-select the item.
+        let score = score_identification_result(&result);
+        assert!(score.confidence < 70, "unconfirmed path tag scored {}", score.confidence);
     }
 
     #[test]
@@ -499,7 +512,7 @@ mod tests {
             .set(
                 "tmdb",
                 "movie",
-                "603",
+                &tmdb_scope("603"),
                 &json!({"id": 603, "title": "The Matrix", "release_date": "1999-03-31"}),
             )
             .unwrap();
@@ -526,7 +539,7 @@ mod tests {
             .set(
                 "tmdb",
                 "movie",
-                "603",
+                &tmdb_scope("603"),
                 &json!({
                     "id": 603,
                     "title": "The Matrix",
@@ -563,7 +576,7 @@ mod tests {
             .set(
                 "tmdb",
                 "search_movie",
-                "Carry On Regardless_1961",
+                &tmdb_scope("Carry On Regardless_1961"),
                 &json!([
                     {
                         "id": 12345,
@@ -599,7 +612,7 @@ mod tests {
             .set(
                 "tmdb",
                 "search_movie",
-                "Problemista_2023",
+                &tmdb_scope("Problemista_2023"),
                 &json!([
                     {
                         "id": 1,
@@ -639,7 +652,7 @@ mod tests {
             .set(
                 "tmdb",
                 "search_tv",
-                "Firefly_",
+                &tmdb_scope("Firefly_"),
                 &json!([
                     {
                         "id": 17975,
@@ -677,7 +690,7 @@ mod tests {
             .set(
                 "tmdb",
                 "search_tv",
-                "Battlestar Galactica_2004",
+                &tmdb_scope("Battlestar Galactica_2004"),
                 &json!([
                     {
                         "id": 11559,
@@ -719,7 +732,7 @@ mod tests {
             .set(
                 "tmdb",
                 "search_tv",
-                "Battlestar Galactica_",
+                &tmdb_scope("Battlestar Galactica_"),
                 &json!([
                     {
                         "id": 11559,

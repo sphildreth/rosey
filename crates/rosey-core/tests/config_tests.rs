@@ -106,6 +106,30 @@ mod config_tests {
     }
 
     #[test]
+    fn save_config_writes_atomically_and_privately() {
+        let _guard = env_lock();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let key = config_env_key();
+        let _env = set_env_var(key, temp_dir.path());
+
+        let mut config = RoseyConfig::default();
+        config.paths.source = "/media/source".into();
+        rosey_core::save_config(&config).unwrap();
+
+        let path = rosey_core::config_path();
+        let saved: RoseyConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.paths.source, "/media/source");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config contains provider keys and must be private");
+        }
+    }
+
+    #[test]
     fn config_path_exists_for_current_platform() {
         let path = rosey_core::config_path();
         assert!(path.to_string_lossy().contains("rosey"));

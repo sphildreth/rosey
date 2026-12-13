@@ -1,3 +1,9 @@
+> Status note (2026-12-13): the Python golden-master harness described below was never wired
+> into Cargo and the Python reference is no longer in this workspace. ADR-0004 is marked
+> superseded. Current parity coverage is table-driven parser tests plus shared fixtures under
+> `tests/fixtures`; see `crates/rosey-core/tests/fixture_tests.rs` and
+> `crates/rosey-fs/tests/scanner_tests.rs`.
+
 # Parity Strategy
 
 ## Goal

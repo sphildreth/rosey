@@ -8,7 +8,7 @@ Use this when replacing the Python Rosey repo with the Rust rewrite.
 - [x] TUI supports scan/results/preview/dry-run
 - [x] mover has operation journal
 - [x] mover has temp-dir integration tests
-- [x] key Python golden parity tests pass
+- [x] key parity/fixture tests pass (golden harness deferred per ADR-0004)
 - [x] README describes Rust version accurately
 - [ ] user docs are updated
 - [ ] release artifacts are tested on Linux

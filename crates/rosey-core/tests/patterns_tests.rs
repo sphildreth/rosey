@@ -360,3 +360,42 @@ fn clean_title_basic() {
 fn clean_title_underscores() {
     assert_eq!(clean_title("Show_Name_S01E01"), "Show Name");
 }
+
+#[test]
+fn episode_resolution_tags_are_not_parsed_as_ranges() {
+    for filename in [
+        "Show.S01E02.1080p.mkv",
+        "Show.S01E02.2160p.WEB-DL.mkv",
+        "Show.S01E02.720p.mkv",
+        "Show.S01E02 1080p.mkv",
+        "Show.S01E02-E1080.mkv",
+    ] {
+        let parsed = extract_episode_info(filename, None)
+            .unwrap_or_else(|| panic!("expected an episode match for {filename}"));
+        assert_eq!(parsed.episodes, vec![2], "resolution tag parsed as a range in {filename}");
+    }
+}
+
+#[test]
+fn episode_range_requires_explicit_marker_or_plausible_dash() {
+    for (filename, expected) in [
+        ("Show.S02E10-E11.mkv", vec![10, 11]),
+        ("Show.S01E01E02.mkv", vec![1, 2]),
+        ("Show.S01E01-02.mkv", vec![1, 2]),
+        ("Show.S01E01 - E03.mkv", vec![1, 2, 3]),
+        ("Show.S01E01.1080p.mkv", vec![1]),
+    ] {
+        let parsed = extract_episode_info(filename, None)
+            .unwrap_or_else(|| panic!("expected an episode match for {filename}"));
+        assert_eq!(parsed.episodes, expected, "unexpected episodes for {filename}");
+    }
+}
+
+#[test]
+fn year_context_with_multibyte_characters_does_not_panic() {
+    // Regression: the date-context window used to slice at byte offset +15, which can
+    // land inside a multi-byte character and panic on valid UTF-8 filenames.
+    assert_eq!(extract_year("a.2001.bcdefghijé"), Some(2001));
+    assert_eq!(extract_year("Amélie.2001.édition"), Some(2001));
+    assert_eq!(extract_year("映画.2001.日本語"), Some(2001));
+}

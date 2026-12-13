@@ -12,6 +12,8 @@ pub struct ProviderManager {
     pub enabled: bool,
     tmdb: Option<TmdbProvider>,
     tvdb: Option<TvdbProvider>,
+    tmdb_scope: String,
+    tvdb_scope: String,
 }
 
 impl ProviderManager {
@@ -41,7 +43,14 @@ impl ProviderManager {
                 })?
             }
         };
-        Ok(Self { cache, enabled, tmdb: None, tvdb: None })
+        Ok(Self {
+            cache,
+            enabled,
+            tmdb: None,
+            tvdb: None,
+            tmdb_scope: String::new(),
+            tvdb_scope: String::new(),
+        })
     }
 
     /// Configure the TMDB provider.
@@ -51,6 +60,9 @@ impl ProviderManager {
         language: impl Into<String>,
         region: impl Into<String>,
     ) {
+        let language = language.into();
+        let region = region.into();
+        self.tmdb_scope = format!("{language}|{region}");
         self.tmdb = Some(TmdbProvider::with_options(
             api_key,
             language,
@@ -61,8 +73,26 @@ impl ProviderManager {
 
     /// Configure the TVDB provider.
     pub fn configure_tvdb(&mut self, api_key: impl Into<String>, language: impl Into<String>) {
+        let language = language.into();
+        self.tvdb_scope = language.clone();
         self.tvdb =
             Some(TvdbProvider::with_options(api_key, language, std::time::Duration::from_secs(10)));
+    }
+
+    fn scope_key(scope: &str, key: &str) -> String {
+        if scope.is_empty() {
+            key.to_string()
+        } else {
+            format!("{scope}|{key}")
+        }
+    }
+
+    fn tmdb_key(&self, key: &str) -> String {
+        Self::scope_key(&self.tmdb_scope, key)
+    }
+
+    fn tvdb_key(&self, key: &str) -> String {
+        Self::scope_key(&self.tvdb_scope, key)
     }
 
     /// Whether the TMDB provider is configured for lookups.
@@ -81,7 +111,11 @@ impl ProviderManager {
             return Vec::new();
         }
 
-        let cache_key = format!("{}_{}", title, year.map(|y| y.to_string()).unwrap_or_default());
+        let cache_key = self.tmdb_key(&format!(
+            "{}_{}",
+            title,
+            year.map(|y| y.to_string()).unwrap_or_default()
+        ));
 
         if use_cache {
             if let Some(cached) = self.cache.get("tmdb", "search_movie", &cache_key) {
@@ -94,7 +128,9 @@ impl ProviderManager {
         let tmdb = self.tmdb.as_ref().unwrap();
         let results = tmdb.search_movie(title, year).await;
 
-        if use_cache {
+        // Empty results may mean a failed request; only cache real hits so a
+        // transient provider failure cannot poison the cache for the whole TTL.
+        if use_cache && !results.is_empty() {
             let value = Value::Array(results.clone());
             let _ = self.cache.set("tmdb", "search_movie", &cache_key, &value);
         }
@@ -108,7 +144,11 @@ impl ProviderManager {
             return Vec::new();
         }
 
-        let cache_key = format!("{}_{}", title, year.map(|y| y.to_string()).unwrap_or_default());
+        let cache_key = self.tmdb_key(&format!(
+            "{}_{}",
+            title,
+            year.map(|y| y.to_string()).unwrap_or_default()
+        ));
 
         if use_cache {
             if let Some(cached) = self.cache.get("tmdb", "search_tv", &cache_key) {
@@ -121,7 +161,7 @@ impl ProviderManager {
         let tmdb = self.tmdb.as_ref().unwrap();
         let results = tmdb.search_tv(title, year).await;
 
-        if use_cache {
+        if use_cache && !results.is_empty() {
             let value = Value::Array(results.clone());
             let _ = self.cache.set("tmdb", "search_tv", &cache_key, &value);
         }
@@ -148,8 +188,11 @@ impl ProviderManager {
             .collect::<Vec<_>>();
 
         if let Some(tvdb) = &self.tvdb {
-            let cache_key =
-                format!("{}_{}", title, year.map(|y| y.to_string()).unwrap_or_default());
+            let cache_key = self.tvdb_key(&format!(
+                "{}_{}",
+                title,
+                year.map(|y| y.to_string()).unwrap_or_default()
+            ));
             let tvdb_results = if use_cache {
                 if let Some(cached) = self
                     .cache
@@ -159,12 +202,14 @@ impl ProviderManager {
                     cached
                 } else {
                     let values = tvdb.search_movie(title, year).await;
-                    let _ = self.cache.set(
-                        "tvdb",
-                        "search_movie",
-                        &cache_key,
-                        &Value::Array(values.clone()),
-                    );
+                    if !values.is_empty() {
+                        let _ = self.cache.set(
+                            "tvdb",
+                            "search_movie",
+                            &cache_key,
+                            &Value::Array(values.clone()),
+                        );
+                    }
                     values
                 }
             } else {
@@ -195,8 +240,11 @@ impl ProviderManager {
             .collect::<Vec<_>>();
 
         if let Some(tvdb) = &self.tvdb {
-            let cache_key =
-                format!("{}_{}", title, year.map(|y| y.to_string()).unwrap_or_default());
+            let cache_key = self.tvdb_key(&format!(
+                "{}_{}",
+                title,
+                year.map(|y| y.to_string()).unwrap_or_default()
+            ));
             let tvdb_results = if use_cache {
                 if let Some(cached) = self
                     .cache
@@ -206,12 +254,14 @@ impl ProviderManager {
                     cached
                 } else {
                     let values = tvdb.search_tv(title, year).await;
-                    let _ = self.cache.set(
-                        "tvdb",
-                        "search_tv",
-                        &cache_key,
-                        &Value::Array(values.clone()),
-                    );
+                    if !values.is_empty() {
+                        let _ = self.cache.set(
+                            "tvdb",
+                            "search_tv",
+                            &cache_key,
+                            &Value::Array(values.clone()),
+                        );
+                    }
                     values
                 }
             } else {
@@ -229,8 +279,9 @@ impl ProviderManager {
             return None;
         }
 
+        let cache_key = self.tmdb_key(movie_id);
         if use_cache {
-            if let Some(cached) = self.cache.get("tmdb", "movie", movie_id) {
+            if let Some(cached) = self.cache.get("tmdb", "movie", &cache_key) {
                 return Some(cached);
             }
         }
@@ -240,7 +291,7 @@ impl ProviderManager {
 
         if let Some(ref data) = result {
             if use_cache {
-                let _ = self.cache.set("tmdb", "movie", movie_id, data);
+                let _ = self.cache.set("tmdb", "movie", &cache_key, data);
             }
         }
 
@@ -257,27 +308,28 @@ impl ProviderManager {
             return None;
         }
 
-        let cache_key = imdb_id.trim();
-        if cache_key.is_empty() {
+        let raw_key = imdb_id.trim();
+        if raw_key.is_empty() {
             return None;
         }
+        let cache_key = self.tmdb_key(raw_key);
 
         if use_cache {
-            if let Some(cached) = self.cache.get("tmdb", "find_person_by_imdb", cache_key) {
-                return parse_find_person_by_imdb(cache_key, &cached);
+            if let Some(cached) = self.cache.get("tmdb", "find_person_by_imdb", &cache_key) {
+                return parse_find_person_by_imdb(raw_key, &cached);
             }
         }
 
         let tmdb = self.tmdb.as_ref().unwrap();
-        let result = tmdb.find_by_external_id(cache_key, "imdb_id").await;
+        let result = tmdb.find_by_external_id(raw_key, "imdb_id").await;
 
         if let Some(ref data) = result {
             if use_cache {
-                let _ = self.cache.set("tmdb", "find_person_by_imdb", cache_key, data);
+                let _ = self.cache.set("tmdb", "find_person_by_imdb", &cache_key, data);
             }
         }
 
-        result.as_ref().and_then(|data| parse_find_person_by_imdb(cache_key, data))
+        result.as_ref().and_then(|data| parse_find_person_by_imdb(raw_key, data))
     }
 
     /// Get cast movie credits for a TMDB person.
@@ -290,23 +342,24 @@ impl ProviderManager {
             return Vec::new();
         }
 
-        let cache_key = person_id.trim();
-        if cache_key.is_empty() {
+        let raw_key = person_id.trim();
+        if raw_key.is_empty() {
             return Vec::new();
         }
+        let cache_key = self.tmdb_key(raw_key);
 
         if use_cache {
-            if let Some(cached) = self.cache.get("tmdb", "person_movie_credits", cache_key) {
+            if let Some(cached) = self.cache.get("tmdb", "person_movie_credits", &cache_key) {
                 return parse_person_movie_credits(&cached);
             }
         }
 
         let tmdb = self.tmdb.as_ref().unwrap();
-        let result = tmdb.get_person_movie_credits(cache_key).await;
+        let result = tmdb.get_person_movie_credits(raw_key).await;
 
         if let Some(ref data) = result {
             if use_cache {
-                let _ = self.cache.set("tmdb", "person_movie_credits", cache_key, data);
+                let _ = self.cache.set("tmdb", "person_movie_credits", &cache_key, data);
             }
         }
 
@@ -319,8 +372,9 @@ impl ProviderManager {
             return None;
         }
 
+        let cache_key = self.tmdb_key(tv_id);
         if use_cache {
-            if let Some(cached) = self.cache.get("tmdb", "tv", tv_id) {
+            if let Some(cached) = self.cache.get("tmdb", "tv", &cache_key) {
                 return Some(cached);
             }
         }
@@ -330,7 +384,7 @@ impl ProviderManager {
 
         if let Some(ref data) = result {
             if use_cache {
-                let _ = self.cache.set("tmdb", "tv", tv_id, data);
+                let _ = self.cache.set("tmdb", "tv", &cache_key, data);
             }
         }
 
@@ -349,7 +403,7 @@ impl ProviderManager {
             return None;
         }
 
-        let cache_key = format!("{tv_id}_s{season}e{episode}");
+        let cache_key = self.tmdb_key(&format!("{tv_id}_s{season}e{episode}"));
 
         if use_cache {
             if let Some(cached) = self.cache.get("tmdb", "episode", &cache_key) {
@@ -439,6 +493,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn scope(key: &str) -> String {
+        format!("en-US|US|{key}")
+    }
+
     #[test]
     fn unavailable_cache_directory_keeps_provider_search_working() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -448,13 +506,32 @@ mod tests {
         let mut manager = ProviderManager::new(&cache_dir, 30, true).unwrap();
         manager.configure_tmdb("test-key", "en-US", "US");
         let results = json!([{"id": 603, "title": "The Matrix"}]);
-        manager.cache.set("tmdb", "search_movie", "The Matrix_1999", &results).unwrap();
+        manager.cache.set("tmdb", "search_movie", &scope("The Matrix_1999"), &results).unwrap();
 
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let matches = runtime.block_on(manager.search_movie_all("The Matrix", Some(1999), true));
 
         assert_eq!(matches, vec![("tmdb".to_string(), results[0].clone())]);
         assert_eq!(std::fs::read_to_string(cache_dir).unwrap(), "not a directory");
+    }
+
+    #[test]
+    fn cache_keys_are_scoped_by_language_and_region() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut manager = ProviderManager::new(temp_dir.path(), 30, true).unwrap();
+        manager.configure_tmdb("test-key", "fr-FR", "FR");
+        manager
+            .cache
+            .set("tmdb", "movie", "fr-FR|FR|603", &json!({"id": 603, "title": "Le Matrice"}))
+            .unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let movie = runtime.block_on(manager.get_movie_by_id("603", true));
+
+        assert_eq!(
+            movie.and_then(|value| value["title"].as_str().map(str::to_string)),
+            Some("Le Matrice".to_string())
+        );
     }
 
     #[test]
@@ -480,7 +557,7 @@ mod tests {
             .set(
                 "tmdb",
                 "find_person_by_imdb",
-                "nm0000702",
+                &scope("nm0000702"),
                 &json!({
                     "person_results": [
                         { "id": 368, "name": "Marlon Brando" }
@@ -508,7 +585,7 @@ mod tests {
             .set(
                 "tmdb",
                 "person_movie_credits",
-                "368",
+                &scope("368"),
                 &json!({
                     "id": 368,
                     "cast": [

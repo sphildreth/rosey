@@ -47,6 +47,7 @@ pub fn run_doctor(config: &RoseyConfig) -> DoctorReport {
     let mut checks = Vec::new();
 
     check_config_path(&config_path, &mut checks);
+    check_config_parse(&config_path, &mut checks);
     check_source_path(&config.paths.source, &mut checks);
     check_target_path("Movies target", &config.paths.movies, &mut checks);
     check_target_path("TV target", &config.paths.tv, &mut checks);
@@ -107,6 +108,31 @@ fn check_config_path(path: &Path, checks: &mut Vec<DoctorCheck>) {
             "Config file does not exist yet; defaults are active.",
             path_detail(path),
         ));
+    }
+}
+
+fn check_config_parse(path: &Path, checks: &mut Vec<DoctorCheck>) {
+    if !path.is_file() {
+        return;
+    }
+
+    match std::fs::read_to_string(path) {
+        Ok(content) => match serde_json::from_str::<RoseyConfig>(&content) {
+            Ok(_) => checks.push(ok(
+                "Config parse",
+                "Config file parses successfully.",
+                path_detail(path),
+            )),
+            Err(error) => checks.push(error_detail(
+                "Config parse",
+                "Config file is not valid Rosey JSON; defaults are active.",
+                path_detail(path),
+                error,
+            )),
+        },
+        Err(_) => {
+            // The readability check already reported read failures.
+        }
     }
 }
 
@@ -505,6 +531,33 @@ mod tests {
             assert_eq!(checks.len(), 1);
             assert_eq!(checks[0].status, DoctorStatus::Ok);
         }
+    }
+
+    #[test]
+    fn config_parse_reports_invalid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rosey.json");
+        std::fs::write(&path, "{ not valid json").unwrap();
+        let mut checks = Vec::new();
+
+        check_config_parse(&path, &mut checks);
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, DoctorStatus::Error);
+        assert_eq!(checks[0].name, "Config parse");
+    }
+
+    #[test]
+    fn config_parse_accepts_valid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rosey.json");
+        std::fs::write(&path, "{}").unwrap();
+        let mut checks = Vec::new();
+
+        check_config_parse(&path, &mut checks);
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, DoctorStatus::Ok);
     }
 
     #[test]

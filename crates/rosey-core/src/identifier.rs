@@ -2,7 +2,6 @@ use camino::Utf8Path;
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::process::Command;
-use std::time::Duration;
 
 use crate::companions::discover_companion_files;
 use crate::config::{IdentificationConfig, RoseyConfig};
@@ -114,17 +113,32 @@ pub fn identify_file_with_options(
         )
     };
 
-    if item.nfo.get("tmdbid").and_then(|v| v.as_ref()).is_none() {
+    // Path-embedded IDs are hints, not trusted metadata (ADR-0006). Keep them in
+    // separate keys so the planner, scorer, and show builder cannot use them until a
+    // provider or cache lookup confirms the identity.
+    if item.nfo.get("tmdbid").and_then(|v| v.as_ref()).is_none()
+        && item.nfo.get("path_tmdbid").and_then(|v| v.as_ref()).is_none()
+    {
         if let Some(tmdb_id) = extract_tmdb_id_from_path(path.as_str()) {
-            item.nfo.insert("tmdbid".to_string(), Some(tmdb_id));
-            reasons.push("TMDB ID from directory name".to_string());
+            item.nfo.insert("path_tmdbid".to_string(), Some(tmdb_id));
+            item.nfo.insert("_id_source".to_string(), Some("path".to_string()));
+            reasons.push(
+                "TMDB ID from directory name (unconfirmed until a provider lookup succeeds)"
+                    .to_string(),
+            );
         }
     }
 
-    if item.nfo.get("imdbid").and_then(|v| v.as_ref()).is_none() {
+    if item.nfo.get("imdbid").and_then(|v| v.as_ref()).is_none()
+        && item.nfo.get("path_imdbid").and_then(|v| v.as_ref()).is_none()
+    {
         if let Some(imdb_id) = extract_imdb_id_from_path(path.as_str()) {
-            item.nfo.insert("imdbid".to_string(), Some(imdb_id));
-            reasons.push("IMDB ID from directory name".to_string());
+            item.nfo.insert("path_imdbid".to_string(), Some(imdb_id));
+            item.nfo.insert("_id_source".to_string(), Some("path".to_string()));
+            reasons.push(
+                "IMDB ID from directory name (unconfirmed until a provider lookup succeeds)"
+                    .to_string(),
+            );
         }
     }
 
@@ -628,9 +642,4 @@ fn is_media_path(path: &Utf8Path) -> bool {
     path.extension()
         .map(|ext| MEDIA_EXTENSIONS.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)))
         .unwrap_or(false)
-}
-
-#[allow(dead_code)]
-fn _duration_timeout() -> Duration {
-    Duration::from_secs(10)
 }

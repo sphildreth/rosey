@@ -24,7 +24,7 @@ Expected layout:
 
 - [x] leave Python repo working
 - [x] tag a final Python baseline when ready (tag: `python-baseline`)
-- [x] add golden exporter scripts only if useful (`scripts/golden_exporter.py`)
+- [x] add golden exporter scripts only if useful (later removed; see ADR-0004 status)
 - [x] collect fixtures for important edge cases (`tests/fixtures/`: media_tree_001, media_tree_sidecars, media_tree_conflicts, nfo, filenames)
 
 ### Phase 1 — Rust workspace [COMPLETE]
@@ -46,7 +46,7 @@ Expected layout:
 - [x] port filename pattern logic
 - [x] port year/date/episode/part extraction
 - [x] port title cleanup
-- [x] add parity/golden tests
+- [x] add parity tests (table-driven + shared fixtures; golden harness deferred per ADR-0004)
 
 ### Phase 4 — Planner parity [COMPLETE]
 

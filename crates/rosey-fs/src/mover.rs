@@ -20,6 +20,9 @@ pub enum MoveError {
     #[error("destination exists: {0}")]
     DestinationExists(Utf8PathBuf),
 
+    #[error("source and destination are the same path: {0}")]
+    SameSourceAndDestination(Utf8PathBuf),
+
     #[error("filesystem operation failed: {0}")]
     Io(String),
 }
@@ -32,7 +35,7 @@ pub struct MoveRequest {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MoveAction {
     Moved,
@@ -76,6 +79,23 @@ pub fn same_volume(source: &Utf8Path, dest: &Utf8Path) -> bool {
     #[cfg(not(unix))]
     {
         false
+    }
+}
+
+/// Return whether two paths ultimately refer to the same filesystem entry.
+///
+/// Exact string equality is checked first so a missing destination is still rejected
+/// when the planner produced the source path itself (for example, when no target root
+/// is configured). When both paths exist, canonicalization also catches aliases such
+/// as relative paths or duplicate separators.
+fn paths_refer_to_same_file(source: &Utf8Path, dest: &Utf8Path) -> bool {
+    if source == dest {
+        return true;
+    }
+
+    match (fs::canonicalize(source.as_std_path()), fs::canonicalize(dest.as_std_path())) {
+        (Ok(source), Ok(dest)) => source == dest,
+        _ => false,
     }
 }
 
@@ -123,6 +143,23 @@ pub fn move_file_transactional_journaled(
         journaled = journal.is_some(),
         "transactional move started"
     );
+
+    if paths_refer_to_same_file(source, dest) {
+        tracing::debug!(
+            source = %source,
+            destination = %dest,
+            "transactional move rejected because source and destination are the same file"
+        );
+        if let Some(j) = journal {
+            j.record_error(
+                JournalOp::Failed,
+                source,
+                dest,
+                "source and destination are the same path",
+            );
+        }
+        return Err(MoveError::SameSourceAndDestination(source.to_path_buf()));
+    }
 
     if dry_run {
         tracing::debug!(source = %source, destination = %dest, "transactional move dry-run");
@@ -252,6 +289,8 @@ pub fn move_file_transactional_journaled(
                 error = %e,
                 "transactional copy failed"
             );
+            // Do not leave a partial copy behind; the source is still intact.
+            let _ = fs::remove_file(effective_dest.as_std_path());
             if let Some(j) = journal {
                 j.record_error(JournalOp::Failed, source, &effective_dest, &e.to_string());
             }
@@ -527,7 +566,7 @@ pub fn move_with_sidecars_journaled(
     all_sources.push(source.clone());
     all_sources.extend(sidecars.clone());
 
-    let mut moved_files: Vec<Utf8PathBuf> = Vec::new();
+    let mut completed: Vec<CompletedFileMove> = Vec::new();
     let mut result = MoveResult {
         success: false,
         moved: Vec::new(),
@@ -538,26 +577,35 @@ pub fn move_with_sidecars_journaled(
         errors: Vec::new(),
     };
 
-    let dest_dir = destination.parent().unwrap_or_else(|| Utf8Path::new(""));
-    let preflight =
-        check_preflight(&all_sources.iter().map(|p| p.as_ref()).collect::<Vec<_>>(), dest_dir);
+    // Preflight creates the destination directory and writes a probe file, so it is
+    // deliberately skipped in dry-run mode. A dry run must not mutate the target tree.
+    if !dry_run {
+        let dest_dir = destination.parent().unwrap_or_else(|| Utf8Path::new(""));
+        let preflight =
+            check_preflight(&all_sources.iter().map(|p| p.as_ref()).collect::<Vec<_>>(), dest_dir);
 
-    if !preflight.free_space_ok || !preflight.path_len_ok || !preflight.perms_ok {
-        tracing::debug!(
-            source = %source,
-            destination = %destination,
-            errors = ?preflight.errors,
-            "move with sidecars preflight failed"
-        );
-        if let Some(j) = journal {
-            j.record_error(JournalOp::Failed, source, destination, "preflight checks failed");
+        if !preflight.free_space_ok || !preflight.path_len_ok || !preflight.perms_ok {
+            tracing::debug!(
+                source = %source,
+                destination = %destination,
+                errors = ?preflight.errors,
+                "move with sidecars preflight failed"
+            );
+            if let Some(j) = journal {
+                j.record_error(JournalOp::Failed, source, destination, "preflight checks failed");
+            }
+            result.errors = preflight.errors;
+            return result;
         }
-        result.errors = preflight.errors;
-        return result;
     }
 
-    match move_file_transactional_journaled(source, destination, conflict_policy, dry_run, journal)
-    {
+    let primary_failure = match move_file_transactional_journaled(
+        source,
+        destination,
+        conflict_policy,
+        dry_run,
+        journal,
+    ) {
         Ok((true, action)) => {
             tracing::debug!(
                 source = %source,
@@ -566,16 +614,26 @@ pub fn move_with_sidecars_journaled(
                 "primary media move complete"
             );
             record_action(&mut result, action, destination);
-            moved_files.push(destination.to_path_buf());
-        }
-        Ok((false, _)) | Err(_) => {
-            tracing::debug!(source = %source, destination = %destination, "primary media move failed");
-            result.errors.push(format!("Failed to move {source}"));
-            if let Some(j) = journal {
-                j.record_error(JournalOp::Failed, source, destination, "move failed");
+            if !dry_run && action_needs_rollback(&action) {
+                completed.push(CompletedFileMove {
+                    source: source.clone(),
+                    destination: destination.to_path_buf(),
+                    action,
+                });
             }
-            return result;
+            None
         }
+        Ok((false, action)) => Some(format!("primary move reported {action:?}")),
+        Err(error) => Some(error.to_string()),
+    };
+
+    if let Some(detail) = primary_failure {
+        tracing::debug!(source = %source, destination = %destination, detail = %detail, "primary media move failed");
+        result.errors.push(format!("Failed to move {source}: {detail}"));
+        if let Some(j) = journal {
+            j.record_error(JournalOp::Failed, source, destination, &detail);
+        }
+        return result;
     }
 
     let dest_parent = destination.parent().unwrap_or_else(|| Utf8Path::new(""));
@@ -589,7 +647,7 @@ pub fn move_with_sidecars_journaled(
             "sidecar move started"
         );
 
-        match move_file_transactional_journaled(
+        let failure = match move_file_transactional_journaled(
             sidecar,
             &sidecar_dest,
             conflict_policy,
@@ -604,33 +662,38 @@ pub fn move_with_sidecars_journaled(
                     "sidecar move complete"
                 );
                 record_action(&mut result, action, &sidecar_dest);
-                moved_files.push(sidecar_dest);
-            }
-            Ok((false, _)) | Err(_) => {
-                tracing::debug!(
-                    sidecar = %sidecar,
-                    destination = %sidecar_dest,
-                    moved_files = moved_files.len(),
-                    dry_run,
-                    "sidecar move failed"
-                );
-                if !dry_run {
-                    for moved in &moved_files {
-                        let _ = fs::remove_file(moved.as_std_path());
-                    }
-                    result.rollback_performed = true;
-                    if let Some(j) = journal {
-                        j.record_error(
-                            JournalOp::RolledBack,
-                            sidecar,
-                            &sidecar_dest,
-                            "rollback after sidecar move failure",
-                        );
-                    }
+                if !dry_run && action_needs_rollback(&action) {
+                    completed.push(CompletedFileMove {
+                        source: sidecar.clone(),
+                        destination: sidecar_dest.clone(),
+                        action,
+                    });
                 }
-                result.errors.push(format!("Failed to move sidecar {sidecar}, rolled back"));
-                return result;
+                None
             }
+            Ok((false, action)) => Some(format!("sidecar move reported {action:?}")),
+            Err(error) => Some(error.to_string()),
+        };
+
+        if let Some(detail) = failure {
+            tracing::debug!(
+                sidecar = %sidecar,
+                destination = %sidecar_dest,
+                completed_moves = completed.len(),
+                dry_run,
+                detail = %detail,
+                "sidecar move failed"
+            );
+
+            if !dry_run {
+                let rollback_errors = rollback_completed_moves(&completed, journal);
+                if !completed.is_empty() {
+                    result.rollback_performed = true;
+                }
+                result.errors.extend(rollback_errors);
+            }
+            result.errors.push(format!("Failed to move sidecar {sidecar}: {detail}"));
+            return result;
         }
     }
 
@@ -645,6 +708,128 @@ pub fn move_with_sidecars_journaled(
         "move with sidecars complete"
     );
     result
+}
+
+#[derive(Debug, Clone)]
+struct CompletedFileMove {
+    source: Utf8PathBuf,
+    destination: Utf8PathBuf,
+    #[allow(dead_code)]
+    action: MoveAction,
+}
+
+fn action_needs_rollback(action: &MoveAction) -> bool {
+    !matches!(action, MoveAction::Skipped | MoveAction::WouldMove)
+}
+
+/// Restore files that were moved before a later file in the same operation failed.
+///
+/// Every completed move is undone in reverse order by moving the destination back to
+/// its original source path. Files are never deleted when that would leave the data
+/// with no surviving copy; a cross-volume fallback copies and verifies before removing
+/// the destination. Rollback problems are returned as error strings so the caller can
+/// surface them instead of silently losing data.
+fn rollback_completed_moves(
+    completed: &[CompletedFileMove],
+    journal: Option<&OperationJournal>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+
+    for entry in completed.iter().rev() {
+        let src = entry.source.as_path();
+        let dst = entry.destination.as_path();
+
+        if !dst.exists() {
+            let message =
+                format!("rollback could not restore {src}: moved file {dst} no longer exists");
+            tracing::debug!(source = %src, destination = %dst, "rollback destination missing");
+            errors.push(message.clone());
+            if let Some(journal) = journal {
+                journal.record_error(JournalOp::RolledBack, src, dst, &message);
+            }
+            continue;
+        }
+
+        if src.exists() {
+            // The source was never removed (for example, a cross-volume delete failed).
+            // Keeping the source and dropping the duplicate destination restores the
+            // pre-move state without risking the only copy.
+            match fs::remove_file(dst.as_std_path()) {
+                Ok(()) => {
+                    tracing::debug!(source = %src, destination = %dst, "rollback removed duplicate destination");
+                    if let Some(journal) = journal {
+                        journal.record_op(JournalOp::RolledBack, src, dst);
+                    }
+                }
+                Err(error) => {
+                    let message = format!(
+                        "rollback kept {src} but could not remove duplicate {dst}: {error}"
+                    );
+                    errors.push(message.clone());
+                    if let Some(journal) = journal {
+                        journal.record_error(JournalOp::RolledBack, src, dst, &message);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(parent) = src.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                let message = format!("rollback could not create {parent}: {error}");
+                errors.push(message.clone());
+                if let Some(journal) = journal {
+                    journal.record_error(JournalOp::RolledBack, src, dst, &message);
+                }
+                continue;
+            }
+        }
+
+        match restore_file(dst, src) {
+            Ok(()) => {
+                tracing::debug!(source = %src, destination = %dst, "rollback restored source file");
+                if let Some(journal) = journal {
+                    journal.record_op(JournalOp::RolledBack, src, dst);
+                }
+            }
+            Err(error) => {
+                let message = format!("rollback could not restore {src} from {dst}: {error}");
+                errors.push(message.clone());
+                if let Some(journal) = journal {
+                    journal.record_error(JournalOp::RolledBack, src, dst, &message);
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+fn restore_file(from: &Utf8Path, to: &Utf8Path) -> Result<(), MoveError> {
+    match fs::rename(from.as_std_path(), to.as_std_path()) {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            // A rename can fail across volumes. Copy and verify before removing the
+            // destination so a failed copy never destroys the surviving copy.
+            fs::copy(from.as_std_path(), to.as_std_path()).map_err(|copy_error| {
+                MoveError::Io(format!("rename failed ({rename_error}); copy failed ({copy_error})"))
+            })?;
+
+            let verified = verify_file_copy(from, to).unwrap_or(false);
+            if !verified {
+                let _ = fs::remove_file(to.as_std_path());
+                return Err(MoveError::Io(
+                    "rollback copy verification failed; destination was preserved".to_string(),
+                ));
+            }
+
+            fs::remove_file(from.as_std_path()).map_err(|remove_error| {
+                MoveError::Io(format!(
+                    "rollback copied and verified but could not remove {from}: {remove_error}"
+                ))
+            })
+        }
+    }
 }
 
 fn collect_sidecars(item: &MediaItem) -> Vec<Utf8PathBuf> {
@@ -828,6 +1013,20 @@ pub fn move_show_journaled(
     }
 
     for asset in &show.show_assets {
+        if !asset.destination.is_absolute() {
+            let error = format!("Asset destination is not absolute: {}", asset.destination);
+            result.errors.push(error.clone());
+            result.total_errors += 1;
+            result.asset_results.push(AssetMoveResult {
+                source_path: asset.source_path.clone(),
+                destination: asset.destination.clone(),
+                asset_kind: asset.asset_kind,
+                success: false,
+                error: Some(error),
+            });
+            continue;
+        }
+
         if !asset.source_path.exists() {
             let error = format!("Asset source does not exist: {}", asset.source_path);
             tracing::debug!(
@@ -905,6 +1104,21 @@ pub fn move_show_journaled(
 
     for season in &show.seasons {
         for asset in &season.season_assets {
+            if !asset.destination.is_absolute() {
+                let error =
+                    format!("Season asset destination is not absolute: {}", asset.destination);
+                result.errors.push(error.clone());
+                result.total_errors += 1;
+                result.asset_results.push(AssetMoveResult {
+                    source_path: asset.source_path.clone(),
+                    destination: asset.destination.clone(),
+                    asset_kind: asset.asset_kind,
+                    success: false,
+                    error: Some(error),
+                });
+                continue;
+            }
+
             if !asset.source_path.exists() {
                 let error = format!("Season asset source does not exist: {}", asset.source_path);
                 result.errors.push(error);

@@ -263,6 +263,7 @@ fn discover_season_assets(
     show: &TvShow,
 ) -> Vec<ShowAsset> {
     let mut assets = Vec::new();
+    let episode_stems = episode_stems_for_season(show, season_number);
     let Ok(entries) = fs::read_dir(season_dir.as_std_path()) else {
         return assets;
     };
@@ -274,7 +275,7 @@ fn discover_season_assets(
         };
 
         if path.is_file() {
-            if let Some(asset) = classify_season_file(&path, season_number, show) {
+            if let Some(asset) = classify_season_file(&path, season_number, show, &episode_stems) {
                 assets.push(asset);
             }
         } else if path.is_dir() {
@@ -309,7 +310,27 @@ fn discover_season_assets(
     assets
 }
 
-fn classify_season_file(path: &Utf8Path, season_number: u16, show: &TvShow) -> Option<ShowAsset> {
+/// Stems of episodes in a season, lowercased for case-insensitive filesystems.
+///
+/// Files with these stems (for example `S01E01.srt`) are moved with their episode as
+/// sidecars by the mover. Discovering them again as season assets would move them
+/// twice and report a spurious "asset source does not exist" error.
+fn episode_stems_for_season(show: &TvShow, season_number: u16) -> HashSet<String> {
+    show.seasons
+        .iter()
+        .filter(|season| season.season_number == season_number)
+        .flat_map(|season| season.episodes.iter())
+        .filter_map(|episode| episode.item.source_path.file_stem())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn classify_season_file(
+    path: &Utf8Path,
+    season_number: u16,
+    show: &TvShow,
+    episode_stems: &HashSet<String>,
+) -> Option<ShowAsset> {
     let base_name = path.file_stem().unwrap_or("").to_lowercase();
     let ext = path.extension().unwrap_or("").to_lowercase();
     let file_name_lower = path.file_name().unwrap_or("").to_lowercase();
@@ -319,6 +340,12 @@ fn classify_season_file(path: &Utf8Path, season_number: u16, show: &TvShow) -> O
         && !is_media_ext(&ext)
         && ext != "nfo"
     {
+        return None;
+    }
+
+    // Episode sidecars are owned by the episode move. Keep them out of asset discovery
+    // so a grouped show move does not attempt to move the same file twice.
+    if SUBTITLE_EXTS.contains(ext.as_str()) && episode_stems.contains(&base_name) {
         return None;
     }
 
@@ -686,6 +713,81 @@ mod tests {
             assets.iter().any(|a| a.asset_kind == ShowAssetKind::EpisodeSubtitle),
             "Expected EpisodeSubtitle asset for S01E01.srt, got: {:?}",
             assets
+        );
+    }
+}
+
+#[cfg(test)]
+mod sidecar_asset_tests {
+    use super::*;
+    use crate::models::{IdentifiedEpisode, MediaItem, MediaKind, Score, TvSeason};
+
+    fn episode_for(path: &Utf8Path) -> IdentifiedEpisode {
+        IdentifiedEpisode {
+            item: MediaItem {
+                kind: MediaKind::Episode,
+                source_path: path.to_path_buf(),
+                title: Some("Test Show".into()),
+                year: Some(2020),
+                season: Some(1),
+                episodes: vec![1],
+                part: None,
+                date: None,
+                sidecars: Vec::new(),
+                nfo: Default::default(),
+            },
+            score: Score { confidence: 40, reasons: Vec::new() },
+            destination: Utf8PathBuf::from("/tv/Test Show/Season 01/S01E01.mkv"),
+        }
+    }
+
+    #[test]
+    fn discover_show_assets_skips_episode_sidecar_subtitles() {
+        let dir = tempfile::tempdir().unwrap();
+        let show_dir = dir.path().join("Test Show (2020)");
+        let season_dir = show_dir.join("Season 01");
+        fs::create_dir_all(&season_dir).unwrap();
+        fs::write(season_dir.join("S01E01.mkv"), b"video").unwrap();
+        fs::write(season_dir.join("S01E01.srt"), b"episode subtitles").unwrap();
+        fs::write(season_dir.join("S01E02.srt"), b"orphan subtitles").unwrap();
+
+        let mut show = TvShow {
+            title: "Test Show".to_string(),
+            year: Some(2020),
+            tmdb_id: None,
+            tvdb_id: None,
+            imdb_id: None,
+            source_root: Utf8PathBuf::from_path_buf(show_dir).unwrap(),
+            seasons: vec![TvSeason {
+                season_number: 1,
+                episodes: vec![episode_for(
+                    &Utf8PathBuf::from_path_buf(
+                        dir.path().join("Test Show (2020)/Season 01/S01E01.mkv"),
+                    )
+                    .unwrap(),
+                )],
+                season_assets: Vec::new(),
+            }],
+            show_assets: Vec::new(),
+            confidence: 40,
+            reasons: Vec::new(),
+        };
+        show.show_assets = discover_show_assets(&show);
+
+        assert!(
+            !show.show_assets.iter().any(|asset| {
+                asset.asset_kind == ShowAssetKind::EpisodeSubtitle
+                    && asset.source_path.file_name() == Some("S01E01.srt")
+            }),
+            "episode sidecar must not be discovered as a season asset: {:?}",
+            show.show_assets
+        );
+        assert!(
+            show.show_assets.iter().any(|asset| {
+                asset.asset_kind == ShowAssetKind::EpisodeSubtitle
+                    && asset.source_path.file_name() == Some("S01E02.srt")
+            }),
+            "subtitles without a matching episode should remain assets"
         );
     }
 }

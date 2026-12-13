@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::PathBuf;
 
 pub fn config_path() -> PathBuf {
@@ -16,6 +17,13 @@ pub fn config_path() -> PathBuf {
 
     let config_dir = base.join("rosey");
     std::fs::create_dir_all(&config_dir).ok();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
     config_dir.join("rosey.json")
 }
 
@@ -115,7 +123,9 @@ fn default_true() -> bool {
     true
 }
 fn default_auto_delete_patterns() -> Vec<String> {
-    vec!["sample.mkv".into(), "*.nfo".into(), "*.txt".into()]
+    // Cleanup is destructive. Only delete obvious sample files by default; users can
+    // add broader patterns explicitly. Never default to deleting metadata like `*.nfo`.
+    vec!["sample.mkv".into(), "sample.mp4".into()]
 }
 
 impl Default for BehaviorConfig {
@@ -352,5 +362,29 @@ pub fn load_config() -> RoseyConfig {
 pub fn save_config(config: &RoseyConfig) -> std::io::Result<()> {
     let path = config_path();
     let content = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
-    std::fs::write(&path, content)
+
+    // Write beside the target and rename into place so a crash cannot truncate the
+    // existing config. The file can contain provider API keys, so keep it private.
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let temp_path = parent.join(format!(".rosey.json.tmp-{}", std::process::id()));
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let write_result = (|| {
+        let mut file = options.open(&temp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp_path, &path)
+    })();
+
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    write_result
 }

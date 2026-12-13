@@ -19,6 +19,11 @@ pub fn render(frame: &mut Frame, app: &AppState) {
         return;
     }
 
+    if app.pending_cleanup {
+        render_cleanup_confirmation_dialog(frame, app);
+        return;
+    }
+
     if app.show_confirmation {
         render_confirmation_dialog(frame, app);
         return;
@@ -1079,7 +1084,7 @@ fn render_help(frame: &mut Frame, app: &AppState, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("m  ", app.theme.key),
-            Span::raw("Execute move (requires confirmation in live mode)"),
+            Span::raw("Execute the unfiltered plan (confirmation required in live mode)"),
         ]),
         Line::from(vec![Span::styled("d  ", app.theme.key), Span::raw("Toggle dry-run mode")]),
         Line::from(vec![
@@ -1096,7 +1101,9 @@ fn render_help(frame: &mut Frame, app: &AppState, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("Del", app.theme.key),
-            Span::raw("Remove selected planned move or delete selected scan directory"),
+            Span::raw(
+                "Remove planned move or delete scan directory; D in the dialog deletes the file",
+            ),
         ]),
         Line::from(vec![
             Span::styled("F5 ", app.theme.key),
@@ -1112,10 +1119,13 @@ fn render_help(frame: &mut Frame, app: &AppState, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("x  ", app.theme.key),
-            Span::raw("Clean moved source folders on Transfer Queue"),
+            Span::raw("Preview cleanup of moved source folders; y confirms"),
         ]),
         Line::from(vec![Span::styled("o  ", app.theme.key), Span::raw("Refresh Doctor checks")]),
-        Line::from(vec![Span::styled("Esc", app.theme.key), Span::raw("Clear filter")]),
+        Line::from(vec![
+            Span::styled("Esc", app.theme.key),
+            Span::raw("Clear an applied plan filter (required before moving)"),
+        ]),
         Line::from(vec![Span::styled("↑↓ ", app.theme.key), Span::raw("Navigate items")]),
         Line::from(vec![
             Span::styled("+/-", app.theme.key),
@@ -1168,12 +1178,12 @@ fn render_delete_confirmation_dialog(frame: &mut Frame, app: &AppState) {
                 Line::from(""),
                 Line::from(vec![Span::styled("y removes only from the plan.", app.theme.ok)]),
                 Line::from(vec![Span::styled(
-                    "Del deletes the source file from disk and removes it from the plan.",
+                    "D deletes the source file from disk and removes it from the plan.",
                     app.theme.error,
                 )]),
                 Line::from(""),
                 Line::from(vec![Span::styled(
-                    "y = remove    Del = delete file    n/Esc = cancel",
+                    "y = remove    D = delete file    n/Esc = cancel",
                     app.theme.key,
                 )]),
             ]
@@ -1204,6 +1214,54 @@ fn render_delete_confirmation_dialog(frame: &mut Frame, app: &AppState) {
     frame.render_widget(dialog, dialog_area);
 }
 
+fn render_cleanup_confirmation_dialog(frame: &mut Frame, app: &AppState) {
+    let dialog_area = centered_rect(76, 42, frame.area());
+    let completed = app
+        .transfer_queue
+        .iter()
+        .filter(|transfer| transfer.state == TransferState::Completed)
+        .count();
+    let patterns = if app.config.behavior.auto_delete_patterns.is_empty() {
+        "(none configured)".to_string()
+    } else {
+        app.config.behavior.auto_delete_patterns.join(", ")
+    };
+
+    let lines = vec![
+        Line::from(vec![Span::styled("Confirm Post-Move Cleanup", app.theme.danger_bold)]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Action: ", app.theme.dim),
+            Span::styled("Delete files and empty directories under source.", app.theme.error),
+        ]),
+        Line::from(vec![
+            Span::styled("Source: ", app.theme.dim),
+            Span::raw(app.source_path.as_str()),
+        ]),
+        Line::from(vec![
+            Span::styled("Completed transfers: ", app.theme.dim),
+            Span::raw(completed.to_string()),
+        ]),
+        Line::from(vec![Span::styled("Delete patterns: ", app.theme.dim), Span::raw(patterns)]),
+        Line::from(""),
+        Line::from(vec![Span::styled(
+            "Only completed source directories are cleaned. Empty directories are removed up to the source root.",
+            app.theme.warn,
+        )]),
+        Line::from(""),
+        Line::from(vec![Span::styled(
+            "y = delete    n/Esc = cancel",
+            app.theme.key,
+        )]),
+    ];
+
+    let dialog = Paragraph::new(lines)
+        .block(Block::default().borders(Borders::ALL).border_type(BorderType::Double))
+        .wrap(Wrap { trim: true });
+
+    frame.render_widget(dialog, dialog_area);
+}
+
 fn render_confirmation_dialog(frame: &mut Frame, app: &AppState) {
     let area = frame.area();
     let dialog_area = centered_rect(72, 50, area);
@@ -1224,7 +1282,10 @@ fn render_confirmation_dialog(frame: &mut Frame, app: &AppState) {
         Line::from(vec![Span::raw("Reason: dry-run is off; live moves need confirmation.")]),
         Line::from(""),
         Line::from(vec![Span::raw(format!("Source: {}", app.source_path))]),
-        Line::from(vec![Span::raw(format!("Items to move: {}", app.identified_items.len()))]),
+        Line::from(vec![Span::raw(format!(
+            "Items to move: {}",
+            app.identified_items.iter().filter(|item| !item.needs_review).count()
+        ))]),
         Line::from(vec![Span::raw(format!("Conflict policy: {}", app.get_conflict_policy_name()))]),
         Line::from(""),
         Line::from(vec![Span::styled("y = move now    n/Esc = cancel", app.theme.key)]),
@@ -1664,9 +1725,9 @@ mod tests {
 
         assert!(text.contains("Confirm Plan Removal"));
         assert!(text.contains("y removes only from the plan"));
-        assert!(text.contains("Del deletes the source file"));
+        assert!(text.contains("D deletes the source file"));
         assert!(text.contains("y = remove"));
-        assert!(text.contains("Del = delete file"));
+        assert!(text.contains("D = delete file"));
     }
 
     #[test]

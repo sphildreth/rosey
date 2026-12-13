@@ -29,7 +29,7 @@ static DATE_PATTERN: Lazy<Regex> = Lazy::new(|| {
 /// Accepts up to 4-digit episodes for long-running shows.
 static EPISODE_SXXEYY: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)[Ss](?P<season>\d{1,2})[ ._\-]*[Ee](?P<ep1>\d{1,4})(?:[ ._\-]*-?[ ._\-]*[Ee]?(?P<ep2>\d{1,4}))?",
+        r"(?i)[Ss](?P<season>\d{1,2})[ ._\-]*[Ee](?P<ep1>\d{1,4})(?:(?:[ ._\-]*[Ee]|[ ._\-]*-[ ._\-]*[Ee]?)(?P<ep2>\d{1,4}))?",
     )
     .expect("valid SxxEyy regex")
 });
@@ -261,22 +261,25 @@ enum EpisodeRegexId {
 }
 
 fn regex_id(regex: &Regex) -> EpisodeRegexId {
-    if std::ptr::eq(regex.as_str(), EPISODE_SXXEYY.as_str()) {
+    // Compare pattern text rather than slice pointers; identical `&str` literals are
+    // not guaranteed to have distinct addresses.
+    let pattern = regex.as_str();
+    if pattern == EPISODE_SXXEYY.as_str() {
         EpisodeRegexId::SxxEyy
-    } else if std::ptr::eq(regex.as_str(), EPISODE_X_FORMAT.as_str()) {
+    } else if pattern == EPISODE_X_FORMAT.as_str() {
         EpisodeRegexId::XFormat
-    } else if std::ptr::eq(regex.as_str(), EPISODE_SEP.as_str()) {
+    } else if pattern == EPISODE_SEP.as_str() {
         EpisodeRegexId::Sep
-    } else if std::ptr::eq(regex.as_str(), EPISODE_SXXEPYY.as_str()) {
+    } else if pattern == EPISODE_SXXEPYY.as_str() {
         EpisodeRegexId::SxxEpyy
-    } else if std::ptr::eq(regex.as_str(), EPISODE_WORD.as_str()) {
+    } else if pattern == EPISODE_WORD.as_str() {
         EpisodeRegexId::Word
-    } else if std::ptr::eq(regex.as_str(), EPISODE_AT_START.as_str()) {
+    } else if pattern == EPISODE_AT_START.as_str() {
         EpisodeRegexId::AtStart
-    } else if std::ptr::eq(regex.as_str(), EPISODE_DASH.as_str()) {
+    } else if pattern == EPISODE_DASH.as_str() {
         EpisodeRegexId::Dash
     } else {
-        unreachable!()
+        unreachable!("unregistered episode regex: {pattern}")
     }
 }
 
@@ -319,16 +322,11 @@ fn try_build_episode_match(
     };
 
     let ep1 = caps.name("ep1")?.as_str().parse::<u16>().ok()?;
-    let mut episodes = vec![ep1];
-
-    if let Some(ep2_raw) = caps.name("ep2") {
-        let ep2 = ep2_raw.as_str().parse::<u16>().ok()?;
-        if ep2 > ep1 {
-            episodes = (ep1..=ep2).collect();
-        } else if ep2 != ep1 {
-            episodes.push(ep2);
-        }
-    }
+    let ep2 = match caps.name("ep2") {
+        Some(raw) => Some(raw.as_str().parse::<u16>().ok()?),
+        None => None,
+    };
+    let episodes = episode_numbers(ep1, ep2);
 
     // Dash-separated season-episode: only use if season matches known_season
     if id == EpisodeRegexId::Dash
@@ -345,6 +343,38 @@ fn try_build_episode_match(
     let title = caps.get(0).and_then(|m| extract_episode_title_from_match(filename, m.end()));
 
     Some(EpisodeMatch { season, episodes, title })
+}
+
+/// Expand a single episode or a plausible multi-episode range.
+///
+/// Release names commonly append resolution or source tags immediately after the
+/// episode marker (for example `Show.S01E02.1080p.mkv`). Those numbers must never be
+/// interpreted as a second episode, and a two-number match is only accepted as a
+/// range when the second episode is plausible for the same season.
+fn episode_numbers(ep1: u16, ep2: Option<u16>) -> Vec<u16> {
+    const MAX_PLAUSIBLE_EPISODE: u16 = 999;
+    const MAX_MULTI_EPISODE_SPAN: u16 = 50;
+
+    let mut episodes = vec![ep1];
+    let Some(ep2) = ep2 else {
+        return episodes;
+    };
+
+    if ep2 > MAX_PLAUSIBLE_EPISODE {
+        return episodes;
+    }
+
+    if ep2 > ep1 {
+        if ep2 - ep1 <= MAX_MULTI_EPISODE_SPAN {
+            episodes = (ep1..=ep2).collect();
+        }
+        // An implausible span (for example S01E02-1080) is ignored instead of
+        // generating hundreds of episode entries.
+    } else if ep2 != ep1 {
+        episodes.push(ep2);
+    }
+
+    episodes
 }
 
 fn extract_episode_title_from_match(filename: &str, after_pos: usize) -> Option<String> {
@@ -460,10 +490,30 @@ pub fn extract_year(filename: &str) -> Option<u16> {
 /// Check whether a year at `position` is part of a YYYY-MM-DD or YYYY.MM.DD
 /// by inspecting the surrounding characters.
 fn is_year_in_date_context(filename: &str, position: usize) -> bool {
-    let context_start = position.saturating_sub(2);
-    let context_end = (position + 15).min(filename.len());
+    // Byte offsets from regex matches are code-point boundaries, but the widened
+    // context window can start or end in the middle of a multi-byte character.
+    // Clamp the window to char boundaries before slicing; filenames are arbitrary
+    // UTF-8 and must never panic the scanner.
+    let context_start = floor_char_boundary(filename, position.saturating_sub(2));
+    let context_end = ceil_char_boundary(filename, (position + 15).min(filename.len()));
     let context = &filename[context_start..context_end];
     DATE_PATTERN.is_match(context)
+}
+
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }
 
 pub fn extract_part(filename: &str) -> Option<u16> {

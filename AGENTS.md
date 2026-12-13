@@ -9,7 +9,7 @@ Rosey is a media organizer for Jellyfin. This repository contains the Rust imple
 /design     design docs, ADRs, prompts, planning notes
 /design/adr architectural decision records
 crates/     Rust workspace crates
-tests/      cross-crate fixtures, golden files, integration assets
+tests/      cross-crate fixtures and integration assets
 ```
 
 ## Read First

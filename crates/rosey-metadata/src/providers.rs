@@ -13,33 +13,20 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     pub fn new(max_rps: usize) -> Self {
+        let max_rps = max_rps.max(1);
         Self { max_rps, last_request_times: Arc::new(Mutex::new(VecDeque::with_capacity(max_rps))) }
     }
 
-    /// Acquire a token, blocking if necessary.
+    /// Acquire a token, waiting when the one-second window is full.
+    ///
+    /// The lock is released while sleeping and the window is re-checked after waking,
+    /// so concurrent callers cannot all be released at once and exceed `max_rps`.
     pub async fn acquire(&self) {
-        let mut times = self.last_request_times.lock().await;
-        let now = Instant::now();
-
-        // Remove timestamps older than 1 second
-        while let Some(front) = times.front() {
-            if now.duration_since(*front) >= Duration::from_secs(1) {
-                times.pop_front();
-            } else {
-                break;
-            }
-        }
-
-        // If we've hit the limit, wait
-        if times.len() >= self.max_rps {
-            let oldest = times.front().unwrap();
-            let sleep_time = Duration::from_secs(1).saturating_sub(now.duration_since(*oldest));
-            if sleep_time > Duration::ZERO {
-                drop(times);
-                tokio::time::sleep(sleep_time).await;
-                // Re-acquire lock and clean up again
+        loop {
+            let wait = {
                 let mut times = self.last_request_times.lock().await;
                 let now = Instant::now();
+
                 while let Some(front) = times.front() {
                     if now.duration_since(*front) >= Duration::from_secs(1) {
                         times.pop_front();
@@ -47,12 +34,23 @@ impl RateLimiter {
                         break;
                     }
                 }
-                times.push_back(Instant::now());
-                return;
-            }
-        }
 
-        times.push_back(now);
+                if times.len() < self.max_rps {
+                    times.push_back(now);
+                    return;
+                }
+
+                times
+                    .front()
+                    .map(|oldest| {
+                        Duration::from_secs(1).saturating_sub(now.duration_since(*oldest))
+                    })
+                    .unwrap_or(Duration::from_millis(1))
+                    .max(Duration::from_millis(1))
+            };
+
+            tokio::time::sleep(wait).await;
+        }
     }
 }
 
@@ -115,17 +113,23 @@ impl TmdbProvider {
 
         let url = format!("{}{}", Self::BASE_URL, endpoint);
 
-        match self.client.get(&url).query(&query).send().await {
-            Ok(resp) => {
-                if resp.status() == 429 && retry_count == 0 {
-                    // Rate limited — simple backoff then retry once
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    return Box::pin(self._request(endpoint, params, retry_count + 1)).await;
-                }
-                resp.json::<T>().await.ok()
-            }
-            Err(_) => None,
+        let response = match self.client.get(&url).query(&query).send().await {
+            Ok(response) => response,
+            Err(_) => return None,
+        };
+
+        let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS && retry_count == 0 {
+            // Rate limited — simple backoff then retry once.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            return Box::pin(self._request(endpoint, params, retry_count + 1)).await;
         }
+        if !status.is_success() {
+            // Never deserialize an error body as if it were data.
+            return None;
+        }
+
+        response.json::<T>().await.ok()
     }
 
     /// Search for movies by title and optional year.
@@ -270,24 +274,43 @@ impl TvdbProvider {
         endpoint: &str,
         params: &[(&str, &str)],
     ) -> Option<T> {
-        if !self.ensure_token().await {
-            return None;
-        }
-
-        let token = self.token.lock().unwrap().clone().unwrap_or_default();
         let url = format!("{}{}", Self::BASE_URL, endpoint);
 
-        match self
-            .client
-            .get(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .query(&params)
-            .send()
-            .await
-        {
-            Ok(resp) => resp.json::<T>().await.ok(),
-            Err(_) => None,
+        for attempt in 0..2 {
+            let token = {
+                if !self.ensure_token().await {
+                    return None;
+                }
+                self.token.lock().unwrap().clone().unwrap_or_default()
+            };
+
+            let response = match self
+                .client
+                .get(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .query(&params)
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(_) => return None,
+            };
+
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                // The cached token may have been revoked; force a fresh login once.
+                *self.token.lock().unwrap() = None;
+                *self.token_expires.lock().unwrap() = Instant::now();
+                continue;
+            }
+            if !status.is_success() {
+                return None;
+            }
+
+            return response.json::<T>().await.ok();
         }
+
+        None
     }
 
     /// Search for movies by title and optional year.
@@ -358,5 +381,18 @@ impl TvdbProvider {
                 && ep.get("number").and_then(|n| n.as_u64()).map(|n| n as u16 == episode)
                     == Some(true)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_rate_limit_is_clamped_to_one() {
+        let limiter = RateLimiter::new(0);
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(limiter.acquire());
     }
 }
