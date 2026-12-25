@@ -1,6 +1,7 @@
 use decentdb::{Db, DbConfig, DbError, QueryResult, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DECENTDB_MIGRATE_BIN_ENV: &str = "ROSEY_DECENTDB_MIGRATE";
@@ -10,7 +11,7 @@ const DECENTDB_RESET_ON_UNSUPPORTED_ENV: &str = "ROSEY_DECENTDB_RESET_ON_UNSUPPO
 ///
 /// Mirrors Python `ProviderCache` from `rosey/providers/cache.py`.
 pub struct ProviderCache {
-    db: Db,
+    db: Mutex<Db>,
     ttl_seconds: u64,
 }
 
@@ -43,13 +44,13 @@ impl ProviderCache {
             )",
         )?;
         db.execute("CREATE INDEX IF NOT EXISTS idx_updated_at ON cache(updated_at)")?;
-        Ok(Self { db, ttl_seconds: ttl_days as u64 * 24 * 3600 })
+        Ok(Self { db: Mutex::new(db), ttl_seconds: ttl_days as u64 * 24 * 3600 })
     }
 
     /// Get cached data if not expired.
     pub fn get(&self, provider: &str, kind: &str, key: &str) -> Option<serde_json::Value> {
-        let result = self
-            .db
+        let db = self.db.lock().ok()?;
+        let result = db
             .execute_with_params(
                 "SELECT data, updated_at FROM cache
                  WHERE provider = $1 AND kind = $2 AND key = $3",
@@ -65,7 +66,7 @@ impl ProviderCache {
         let updated_at = int_value(values.get(1)?)?;
 
         if updated_at < self.expiry_cutoff() {
-            let _ = self.delete_key(provider, kind, key);
+            let _ = delete_key_on(&db, provider, kind, key);
             return None;
         }
 
@@ -82,8 +83,9 @@ impl ProviderCache {
     ) -> decentdb::Result<()> {
         let data_json = serde_json::to_string(data).unwrap_or_default();
         let now = now_secs() as i64;
+        let db = self.db.lock().map_err(|err| DbError::internal(err.to_string()))?;
 
-        self.db.execute_with_params(
+        db.execute_with_params(
             "INSERT INTO cache (provider, kind, key, data, updated_at)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (provider, kind, key) DO UPDATE
@@ -103,33 +105,33 @@ impl ProviderCache {
     /// Remove expired entries.
     pub fn clear_expired(&self) -> decentdb::Result<usize> {
         let cutoff = self.expiry_cutoff();
+        let db = self.db.lock().map_err(|err| DbError::internal(err.to_string()))?;
 
-        let count = self.db.execute_with_params(
+        let count = db.execute_with_params(
             "SELECT COUNT(*) FROM cache WHERE updated_at < $1",
             &[Value::Int64(cutoff)],
         )?;
         let expired = first_int(&count).unwrap_or(0) as usize;
 
-        self.db.execute_with_params(
-            "DELETE FROM cache WHERE updated_at < $1",
-            &[Value::Int64(cutoff)],
-        )?;
+        db.execute_with_params("DELETE FROM cache WHERE updated_at < $1", &[Value::Int64(cutoff)])?;
         Ok(expired)
     }
 
     /// Clear all cached data.
     pub fn clear_all(&self) -> decentdb::Result<()> {
-        self.db.execute("DELETE FROM cache")?;
+        let db = self.db.lock().map_err(|err| DbError::internal(err.to_string()))?;
+        db.execute("DELETE FROM cache")?;
         Ok(())
     }
 
     /// Get cache statistics.
     pub fn stats(&self) -> decentdb::Result<CacheStats> {
         let cutoff = self.expiry_cutoff();
+        let db = self.db.lock().map_err(|err| DbError::internal(err.to_string()))?;
 
-        let total_result = self.db.execute("SELECT COUNT(*) FROM cache")?;
+        let total_result = db.execute("SELECT COUNT(*) FROM cache")?;
         let total = first_int(&total_result).unwrap_or(0) as usize;
-        let expired_result = self.db.execute_with_params(
+        let expired_result = db.execute_with_params(
             "SELECT COUNT(*) FROM cache WHERE updated_at < $1",
             &[Value::Int64(cutoff)],
         )?;
@@ -138,21 +140,21 @@ impl ProviderCache {
         Ok(CacheStats { total, expired })
     }
 
-    fn delete_key(&self, provider: &str, kind: &str, key: &str) -> decentdb::Result<()> {
-        self.db.execute_with_params(
-            "DELETE FROM cache WHERE provider = $1 AND kind = $2 AND key = $3",
-            &[
-                Value::Text(provider.to_string()),
-                Value::Text(kind.to_string()),
-                Value::Text(key.to_string()),
-            ],
-        )?;
-        Ok(())
-    }
-
     fn expiry_cutoff(&self) -> i64 {
         now_secs().saturating_sub(self.ttl_seconds) as i64
     }
+}
+
+fn delete_key_on(db: &Db, provider: &str, kind: &str, key: &str) -> decentdb::Result<()> {
+    db.execute_with_params(
+        "DELETE FROM cache WHERE provider = $1 AND kind = $2 AND key = $3",
+        &[
+            Value::Text(provider.to_string()),
+            Value::Text(kind.to_string()),
+            Value::Text(key.to_string()),
+        ],
+    )?;
+    Ok(())
 }
 
 fn cache_db_path(path: &Path) -> PathBuf {

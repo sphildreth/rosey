@@ -2,8 +2,8 @@ use crate::theme::Theme;
 use camino::{Utf8Path, Utf8PathBuf};
 use rosey_core::{
     build_and_resolve_tv_shows, identify_file_fast, plan_path, run_doctor, score_identification,
-    ConfidenceThresholds, ConflictPolicy, DoctorReport, MediaItem, MediaKind, Planner, RoseyConfig,
-    Score, TvShow,
+    ConfidenceThresholds, ConflictPolicy, DoctorReport, MediaItem, MediaKind, Planner,
+    ProviderSuggestion, RoseyConfig, Score, TvShow,
 };
 use rosey_fs::ScanResult;
 use serde::{Deserialize, Serialize};
@@ -68,15 +68,22 @@ pub struct IdentifiedItem {
     pub destination: Utf8PathBuf,
     #[serde(default)]
     pub needs_review: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<ProviderSuggestion>,
 }
 
 impl IdentifiedItem {
     pub fn planned(media_item: MediaItem, score: Score, destination: Utf8PathBuf) -> Self {
-        Self { media_item, score, destination, needs_review: false }
+        Self { media_item, score, destination, needs_review: false, suggestions: Vec::new() }
     }
 
     pub fn needs_review(mut self, needs_review: bool) -> Self {
         self.needs_review = needs_review;
+        self
+    }
+
+    pub fn with_suggestions(mut self, suggestions: Vec<ProviderSuggestion>) -> Self {
+        self.suggestions = suggestions;
         self
     }
 
@@ -167,6 +174,8 @@ pub enum SettingsField {
     MaxWorkers,
     ConfidenceYellow,
     ConfidenceGreen,
+    MoviesOwnDir,
+    MinMovieDuration,
     TitleRemoveSegments,
     OnlineProviders,
     TmdbApiKey,
@@ -192,6 +201,8 @@ impl SettingsField {
             SettingsField::MaxWorkers,
             SettingsField::ConfidenceYellow,
             SettingsField::ConfidenceGreen,
+            SettingsField::MoviesOwnDir,
+            SettingsField::MinMovieDuration,
             SettingsField::TitleRemoveSegments,
             SettingsField::OnlineProviders,
             SettingsField::TmdbApiKey,
@@ -217,6 +228,8 @@ impl SettingsField {
             SettingsField::MaxWorkers => "Max Workers",
             SettingsField::ConfidenceYellow => "Yellow Threshold",
             SettingsField::ConfidenceGreen => "Green Threshold",
+            SettingsField::MoviesOwnDir => "Movies Own Directory",
+            SettingsField::MinMovieDuration => "Min Movie Duration (min)",
             SettingsField::TitleRemoveSegments => "Title Remove Segments",
             SettingsField::OnlineProviders => "Online Providers",
             SettingsField::TmdbApiKey => "TMDB API Key",
@@ -869,17 +882,157 @@ impl AppState {
         self.begin_manual_edit_for_item(item_index);
     }
 
+    /// Open the identify overlay for the next planned item that needs review.
+    /// Returns false when no unresolved planned item remains.
+    pub fn begin_review_next_planned_unresolved(&mut self, after_item_index: usize) -> bool {
+        let total = self.identified_items.len();
+        if total == 0 {
+            return false;
+        }
+
+        let next = (after_item_index + 1..total)
+            .chain(0..after_item_index.min(total))
+            .find(|&index| self.identified_items[index].needs_review);
+        let Some(next_index) = next else {
+            return false;
+        };
+
+        if let Some(filtered_pos) =
+            self.filtered_items.iter().position(|&item_index| item_index == next_index)
+        {
+            self.selected_index = filtered_pos;
+        }
+        self.begin_manual_edit_for_item(next_index);
+        true
+    }
+
+    pub fn manual_has_provider_results(&self) -> bool {
+        self.manual_edit.as_ref().is_some_and(|edit| !edit.provider_results.is_empty())
+    }
+
+    pub fn accept_selected_suggestion(&mut self) -> Result<String, String> {
+        let Some(&item_index) = self.filtered_items.get(self.selected_index) else {
+            return Err("No planned item is selected.".to_string());
+        };
+        let Some(suggestion) = self.identified_items[item_index].suggestions.first().cloned()
+        else {
+            return Err("No provider suggestion available for the selected item.".to_string());
+        };
+
+        let movies_root = self.movies_target.as_ref().map(|p| p.as_str()).unwrap_or("");
+        let tv_root = self.tv_target.as_ref().map(|p| p.as_str()).unwrap_or("");
+        let threshold = self.confidence_threshold;
+
+        let item = &mut self.identified_items[item_index];
+        apply_provider_match(
+            &mut item.media_item,
+            &suggestion.provider,
+            &suggestion.id,
+            suggestion.kind,
+            &suggestion.title,
+            suggestion.year,
+        );
+        item.suggestions.clear();
+        item.score = score_identification(&item.media_item);
+        item.destination = plan_path(&item.media_item, movies_root, tv_root);
+        item.needs_review = item.score.confidence < threshold;
+
+        let source_path = item.media_item.source_path.clone();
+        self.rebuild_filtered();
+        if self.show_group_mode {
+            self.build_tv_shows_from_items();
+        }
+        if let Some(pos) = self
+            .filtered_items
+            .iter()
+            .position(|&idx| self.identified_items[idx].media_item.source_path == source_path)
+        {
+            self.selected_index = pos;
+        }
+
+        let year = suggestion.year.map(|y| y.to_string()).unwrap_or_else(|| "?".to_string());
+        Ok(format!(
+            "Accepted {} ({year}) [{}]",
+            suggestion.title,
+            suggestion.provider.to_uppercase()
+        ))
+    }
+
+    pub fn accept_all_high_confidence_suggestions(&mut self, min_score: u8) -> usize {
+        let movies_root = self.movies_target.as_ref().map(|p| p.as_str()).unwrap_or("");
+        let tv_root = self.tv_target.as_ref().map(|p| p.as_str()).unwrap_or("");
+        let threshold = self.confidence_threshold;
+        let mut accepted = 0usize;
+
+        for item in &mut self.identified_items {
+            if !item.needs_review {
+                continue;
+            }
+            let Some(suggestion) =
+                item.suggestions.first().filter(|s| s.score >= min_score).cloned()
+            else {
+                continue;
+            };
+
+            apply_provider_match(
+                &mut item.media_item,
+                &suggestion.provider,
+                &suggestion.id,
+                suggestion.kind,
+                &suggestion.title,
+                suggestion.year,
+            );
+            item.suggestions.clear();
+            item.score = score_identification(&item.media_item);
+            item.destination = plan_path(&item.media_item, movies_root, tv_root);
+            item.needs_review = item.score.confidence < threshold;
+            accepted += 1;
+        }
+
+        if accepted > 0 {
+            self.rebuild_filtered();
+            if self.show_group_mode {
+                self.build_tv_shows_from_items();
+            }
+            self.selected_index =
+                self.selected_index.min(self.filtered_items.len().saturating_sub(1));
+        }
+
+        accepted
+    }
+
     fn begin_manual_edit_for_item(&mut self, item_index: usize) {
-        let item = &self.identified_items[item_index].media_item;
+        let identified = &self.identified_items[item_index];
+        let item = &identified.media_item;
+        let provider_results: Vec<ManualProviderResult> = identified
+            .suggestions
+            .iter()
+            .map(|suggestion| ManualProviderResult {
+                provider: suggestion.provider.clone(),
+                id: suggestion.id.clone(),
+                kind: suggestion.kind,
+                title: suggestion.title.clone(),
+                year: suggestion.year,
+            })
+            .collect();
+        let search_status = if provider_results.is_empty() {
+            SEARCH_ON_OPEN_STATUS.to_string()
+        } else {
+            format!(
+                "Showing {} cached suggestion(s); Enter applies or F5 re-searches.",
+                provider_results.len()
+            )
+        };
+
         self.manual_edit = Some(ManualEditState {
             target: ManualEditTarget::Planned { item_index },
             field: ManualField::Title,
             kind: item.kind,
             title: item.title.clone().unwrap_or_default(),
             year: item.year.map(|year| year.to_string()).unwrap_or_default(),
-            provider_results: Vec::new(),
+            provider_results,
             provider_index: 0,
-            search_status: SEARCH_ON_OPEN_STATUS.to_string(),
+            search_status,
         });
     }
 
@@ -995,25 +1148,14 @@ impl AppState {
             return;
         };
 
-        media_item.kind = provider_result.kind;
-        media_item.title = Some(provider_result.title.clone());
-        media_item.year = provider_result.year;
-        if provider_result.kind == MediaKind::Movie {
-            media_item.season = None;
-            media_item.episodes.clear();
-            media_item.date = None;
-        }
-        let id_key = if provider_result.provider == "tvdb" {
-            "tvdbid".to_string()
-        } else {
-            "tmdbid".to_string()
-        };
-        media_item.nfo.insert(id_key, Some(provider_result.id.clone()));
-        media_item.nfo.insert("_source".to_string(), Some("identification".to_string()));
-        media_item.nfo.insert("title".to_string(), Some(provider_result.title.clone()));
-        if let Some(year) = provider_result.year {
-            media_item.nfo.insert("year".to_string(), Some(year.to_string()));
-        }
+        apply_provider_match(
+            &mut media_item,
+            &provider_result.provider,
+            &provider_result.id,
+            provider_result.kind,
+            &provider_result.title,
+            provider_result.year,
+        );
 
         self.upsert_manual_item(edit.target, media_item);
     }
@@ -1128,6 +1270,12 @@ impl AppState {
             SettingsField::MaxWorkers => self.max_workers.to_string(),
             SettingsField::ConfidenceYellow => self.confidence_threshold.to_string(),
             SettingsField::ConfidenceGreen => self.confidence_thresholds.green.to_string(),
+            SettingsField::MoviesOwnDir => {
+                self.config.identification.movies_always_in_own_directory.to_string()
+            }
+            SettingsField::MinMovieDuration => {
+                self.config.identification.minimum_movie_duration_minutes.to_string()
+            }
             SettingsField::TitleRemoveSegments => {
                 self.config.identification.title_remove_segments.join(",")
             }
@@ -1195,6 +1343,14 @@ impl AppState {
             }
             SettingsField::ConfidenceGreen => {
                 self.confidence_thresholds.green = parse_u8_percent(value)?;
+            }
+            SettingsField::MoviesOwnDir => {
+                self.config.identification.movies_always_in_own_directory = parse_bool(value)?;
+            }
+            SettingsField::MinMovieDuration => {
+                self.config.identification.minimum_movie_duration_minutes = value
+                    .parse()
+                    .map_err(|_| "Duration must be a non-negative integer.".to_string())?;
             }
             SettingsField::TitleRemoveSegments => {
                 self.config.identification.title_remove_segments = value
@@ -1273,6 +1429,32 @@ impl AppState {
             ConflictPolicy::Replace => "Replace",
             ConflictPolicy::KeepBoth => "Keep Both",
         }
+    }
+}
+
+fn apply_provider_match(
+    media_item: &mut MediaItem,
+    provider: &str,
+    id: &str,
+    kind: MediaKind,
+    title: &str,
+    year: Option<u16>,
+) {
+    media_item.kind = kind;
+    media_item.title = Some(title.to_string());
+    media_item.year = year;
+    if kind == MediaKind::Movie {
+        media_item.season = None;
+        media_item.episodes.clear();
+        media_item.date = None;
+    }
+    let id_key = if provider == "tvdb" { "tvdbid" } else { "tmdbid" };
+    media_item.nfo.insert(id_key.to_string(), Some(id.to_string()));
+    media_item.nfo.insert("_source".to_string(), Some("identification".to_string()));
+    media_item.nfo.insert("_provider".to_string(), Some(provider.to_string()));
+    media_item.nfo.insert("title".to_string(), Some(title.to_string()));
+    if let Some(year) = year {
+        media_item.nfo.insert("year".to_string(), Some(year.to_string()));
     }
 }
 
@@ -1428,6 +1610,7 @@ mod tests {
             score: Score { confidence: 90, reasons: Vec::new() },
             destination: Utf8PathBuf::from("/movies/Movie (2020)/Movie (2020).mkv"),
             needs_review: false,
+            suggestions: Vec::new(),
         });
         app.rebuild_filtered();
 
@@ -1476,6 +1659,7 @@ mod tests {
             score: Score { confidence: 90, reasons: Vec::new() },
             destination: Utf8PathBuf::from("/movies/Movie (2020)/Movie (2020).mkv"),
             needs_review: false,
+            suggestions: Vec::new(),
         });
         app.rebuild_filtered();
         app.pending_delete = Some(PendingDelete::PlanItem { item_index: 0 });
@@ -1528,6 +1712,7 @@ mod tests {
             score: Score { confidence: 90, reasons: Vec::new() },
             destination: Utf8PathBuf::from("/movies/Movie (2020)/Movie (2020).mkv"),
             needs_review: false,
+            suggestions: Vec::new(),
         });
         app.rebuild_filtered();
 
@@ -1561,6 +1746,7 @@ mod tests {
             score: Score { confidence: 0, reasons: Vec::new() },
             destination: Utf8PathBuf::from("/old"),
             needs_review: false,
+            suggestions: Vec::new(),
         });
         app.rebuild_filtered();
         app.begin_manual_edit();
@@ -1632,6 +1818,7 @@ mod tests {
             score: Score { confidence: 0, reasons: Vec::new() },
             destination: Utf8PathBuf::from("/old"),
             needs_review: false,
+            suggestions: Vec::new(),
         });
         app.rebuild_filtered();
         app.begin_manual_edit();
@@ -1721,5 +1908,143 @@ mod tests {
 
         assert!(err.contains("ask"));
         assert_eq!(app.config.behavior.conflict_policy, "ask");
+    }
+
+    #[test]
+    fn settings_edit_updates_movie_directory_and_duration_options() {
+        let config = RoseyConfig::default();
+        let mut app = AppState::new(&config, Utf8PathBuf::from("/source"), None, None);
+
+        app.settings_edit =
+            Some(SettingsEditState { field: SettingsField::MoviesOwnDir, value: "true".into() });
+        app.apply_settings_edit().unwrap();
+        app.settings_edit =
+            Some(SettingsEditState { field: SettingsField::MinMovieDuration, value: "45".into() });
+        app.apply_settings_edit().unwrap();
+
+        assert!(app.config.identification.movies_always_in_own_directory);
+        assert_eq!(app.config.identification.minimum_movie_duration_minutes, 45);
+    }
+
+    #[test]
+    fn accept_selected_and_all_suggestions_promote_review_items() {
+        let config = RoseyConfig::default();
+        let mut app = AppState::new(
+            &config,
+            Utf8PathBuf::from("/source"),
+            Some(Utf8PathBuf::from("/movies")),
+            Some(Utf8PathBuf::from("/tv")),
+        );
+        app.confidence_threshold = 40;
+        app.identified_items.push(
+            IdentifiedItem::planned(
+                MediaItem {
+                    kind: MediaKind::Movie,
+                    source_path: Utf8PathBuf::from("/source/Movie.One.mkv"),
+                    title: Some("Movie One".into()),
+                    year: None,
+                    season: None,
+                    episodes: Vec::new(),
+                    part: None,
+                    date: None,
+                    sidecars: Vec::new(),
+                    nfo: Default::default(),
+                },
+                Score { confidence: 10, reasons: Vec::new() },
+                Utf8PathBuf::from("/movies/Movie One/Movie One.mkv"),
+            )
+            .needs_review(true)
+            .with_suggestions(vec![ProviderSuggestion {
+                provider: "tmdb".into(),
+                id: "101".into(),
+                kind: MediaKind::Movie,
+                title: "Movie One".into(),
+                year: Some(2021),
+                score: 85,
+            }]),
+        );
+        app.identified_items.push(
+            IdentifiedItem::planned(
+                MediaItem {
+                    kind: MediaKind::Movie,
+                    source_path: Utf8PathBuf::from("/source/Movie.Two.mkv"),
+                    title: Some("Movie Two".into()),
+                    year: None,
+                    season: None,
+                    episodes: Vec::new(),
+                    part: None,
+                    date: None,
+                    sidecars: Vec::new(),
+                    nfo: Default::default(),
+                },
+                Score { confidence: 10, reasons: Vec::new() },
+                Utf8PathBuf::from("/movies/Movie Two/Movie Two.mkv"),
+            )
+            .needs_review(true)
+            .with_suggestions(vec![ProviderSuggestion {
+                provider: "tmdb".into(),
+                id: "202".into(),
+                kind: MediaKind::Movie,
+                title: "Movie Two".into(),
+                year: Some(2022),
+                score: 65,
+            }]),
+        );
+        app.rebuild_filtered();
+
+        // Bulk accept with min_score=80 promotes Movie One (85) and leaves Movie Two (65).
+        let accepted = app.accept_all_high_confidence_suggestions(80);
+        assert_eq!(accepted, 1);
+        assert!(!app.identified_items[0].needs_review);
+        assert!(app.identified_items[0].score.confidence >= 70);
+        assert!(app.identified_items[1].needs_review);
+
+        // Select Movie Two and accept its suggestion individually.
+        assert!(app.select_next_needs_review());
+        let msg = app.accept_selected_suggestion().unwrap();
+        assert!(msg.contains("Movie Two"));
+        assert!(!app.identified_items[1].needs_review);
+        assert_eq!(app.needs_review_count(), 0);
+    }
+
+    #[test]
+    fn begin_manual_edit_prepopulates_suggestions_and_advances_planned_review() {
+        let config = RoseyConfig::default();
+        let mut app = AppState::new(&config, Utf8PathBuf::from("/source"), None, None);
+        app.identified_items.push(
+            IdentifiedItem::planned(
+                MediaItem::unknown(Utf8PathBuf::from("/source/First.mkv")),
+                Score { confidence: 10, reasons: Vec::new() },
+                Utf8PathBuf::from("/movies/First.mkv"),
+            )
+            .needs_review(true)
+            .with_suggestions(vec![ProviderSuggestion {
+                provider: "tmdb".into(),
+                id: "1".into(),
+                kind: MediaKind::Movie,
+                title: "First".into(),
+                year: Some(2020),
+                score: 85,
+            }]),
+        );
+        app.identified_items.push(
+            IdentifiedItem::planned(
+                MediaItem::unknown(Utf8PathBuf::from("/source/Second.mkv")),
+                Score { confidence: 10, reasons: Vec::new() },
+                Utf8PathBuf::from("/movies/Second.mkv"),
+            )
+            .needs_review(true),
+        );
+        app.rebuild_filtered();
+
+        app.begin_manual_edit_for_item(0);
+        assert!(app.manual_has_provider_results());
+        app.apply_manual_provider_selection();
+
+        assert!(app.begin_review_next_planned_unresolved(0));
+        assert!(matches!(
+            app.manual_edit.as_ref().expect("overlay open").target,
+            ManualEditTarget::Planned { item_index: 1 }
+        ));
     }
 }

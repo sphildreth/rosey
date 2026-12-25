@@ -46,12 +46,25 @@ impl MediaItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSuggestion {
+    pub provider: String,
+    pub id: String,
+    pub kind: MediaKind,
+    pub title: String,
+    pub year: Option<u16>,
+    /// 0..=100 match similarity score used to rank suggestions and gate bulk-accept.
+    pub score: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentificationResult {
     pub item: MediaItem,
     #[serde(default)]
     pub reasons: Vec<String>,
     #[serde(default)]
     pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<ProviderSuggestion>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

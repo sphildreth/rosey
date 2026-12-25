@@ -1,8 +1,12 @@
 use crate::models::{IdentificationResult, MediaItem, MediaKind, Score, TvShow};
 
 pub fn score_identification(item: &MediaItem) -> Score {
-    let result =
-        IdentificationResult { item: item.clone(), reasons: Vec::new(), errors: Vec::new() };
+    let result = IdentificationResult {
+        item: item.clone(),
+        reasons: Vec::new(),
+        errors: Vec::new(),
+        suggestions: Vec::new(),
+    };
     score_identification_result(&result)
 }
 

@@ -20,3 +20,4 @@ ADRs capture significant decisions for Rosey Rust.
 - [ADR-0008: Recalibrate confidence scoring for parse-only identification](./0008-confidence-score-recalibration.md)
 - [ADR-0009: Keep provider lookups available when the disk cache fails](./0009-provider-cache-fallback.md)
 - [ADR-0010: Track identification provenance separately from trusted metadata](./0010-identification-provenance.md)
+- [ADR-0011: Automate bulk movie identification and preserve review suggestions](./0011-bulk-movie-identification-and-suggestions.md)

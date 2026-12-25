@@ -24,6 +24,7 @@ fn scored(item: MediaItem) -> rosey_core::Score {
         item,
         reasons: Vec::new(),
         errors: Vec::new(),
+        suggestions: Vec::new(),
     })
 }
 

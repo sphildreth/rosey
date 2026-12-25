@@ -113,7 +113,8 @@ static FORMAT_RE: Lazy<Regex> =
 static H264_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\b[Hh]\s*\.?\s*26[45]\b").expect("valid h264 regex"));
 static CODEC_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(x264|x265|h264|h265|hevc|xvid|divx|mp4)\b").expect("valid codec regex")
+    Regex::new(r"(?i)\b(x264|x265|h264|h265|hevc|xvid|divx|mp4|av1|vp9|mpeg2|vc1)\b")
+        .expect("valid codec regex")
 });
 static BIT_DEPTH_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\b\d{1,2}\s*bit\b").expect("valid bit-depth regex"));
@@ -122,9 +123,11 @@ static AUDIO_RE: Lazy<Regex> = Lazy::new(|| {
         .expect("valid audio regex")
 });
 static SOURCE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(?:webrip|web\s+dl|webdl|web|dl|tvrip|bluray|bdrip|dvdrip|hdrip|hdtv|uhd|4k|amzn|nf|hulu|dv)\b")
+    Regex::new(r"(?i)\b(?:webrip|web\s+dl|webdl|web|dl|tvrip|bluray|bdrip|brrip|dvdrip|hdrip|hdtv|uhd|4k|remux|hdr10|hdr|sdr|dovi|hybrid|amzn|nf|hulu|dv|dsnp|atvp|hmax|pcok)\b")
         .expect("valid source regex")
 });
+static HDR10_PLUS_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\bhdr10\+").expect("valid hdr10+ regex"));
 static RELEASE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(proper|repack|internal|extended\s+edition|unrated|remastered|directors?\s+cut|cut|dubbed)\b")
         .expect("valid release regex")
@@ -151,12 +154,54 @@ static BRACKET2_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\[.*?\]").expect("valid bracket2 regex"));
 static RELEASE_GROUP_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"\b(?:GROUP|KOGI|AVS|GGEZ|BAE|RBB|NTB|RARBG|ION10|MEMENTO|KILLERS|ROVERS|SPARKS|FLUX)\b",
+        r"\b(?:GROUP|KOGI|AVS|GGEZ|BAE|RBB|NTB|RARBG|ION10|MEMENTO|KILLERS|ROVERS|SPARKS|FLUX|YTS|YIFY|PSA|QxR|Tigole|FGT|EVO|CMRG|NTG|SYNCOPY|DEFLATE|AMRAP|GHOSTS|TEPES)\b",
     )
     .expect("valid release groups regex")
 });
 static MIXED_GROUP_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\b(?:KOGi|NTb|RBB)\b").expect("valid mixed release groups regex"));
+static EP_DASH_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^\s*[-\u{2013}]\s*(.+)").expect("valid ep dash regex"));
+static EP_TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[.*?\]").expect("valid ep tag regex"));
+static EP_TECH_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?:WEB-?DL|HDTV|BluRay|x264|x265|HEVC|10bit|AV1|REMUX)\b")
+        .expect("valid ep tech regex")
+});
+static EP_EXT_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\.(mkv|mp4|avi|mov|wmv|flv|m4v|mpg|mpeg|webm|ts)$")
+        .expect("valid ep ext regex")
+});
+static VOL_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\b(Vol|Volume)\s+(\d+)\b").expect("valid vol regex"));
+static FALLBACK_YEAR_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\s+(19\d{2}|20\d{2})([\s]|$)").expect("valid year pat"));
+static TRAILING_RELEASE_GROUP_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"-(?P<group>[A-Za-z][A-Za-z0-9]{1,15})$").expect("valid trailing group regex")
+});
+static COMPOUND_END_RE: Lazy<Vec<Regex>> = Lazy::new(|| {
+    COMPOUND_END_PATTERNS
+        .iter()
+        .map(|pat| Regex::new(&format!("(?i){}", pat)).expect("valid compound regex"))
+        .collect()
+});
+static END_DESCRIPTOR_RE: Lazy<Vec<Regex>> = Lazy::new(|| {
+    SINGLE_WORD_DESCRIPTORS
+        .iter()
+        .map(|word| {
+            Regex::new(&format!("(?i)\\s+{}\\s*$", regex::escape(word)))
+                .expect("valid descriptor regex")
+        })
+        .collect()
+});
+static START_DESCRIPTOR_RE: Lazy<Vec<Regex>> = Lazy::new(|| {
+    SINGLE_WORD_DESCRIPTORS
+        .iter()
+        .map(|word| {
+            Regex::new(&format!("(?i)^{}\\s+", regex::escape(word)))
+                .expect("valid start descriptor regex")
+        })
+        .collect()
+});
 static STRAY_EP_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\b[Ee]\d{1,4}\b").expect("valid stray ep regex"));
 static STRAY_DIGITS_RE: Lazy<Regex> =
@@ -385,8 +430,7 @@ fn extract_episode_title_from_match(filename: &str, after_pos: usize) -> Option<
 
     let title: String;
     // Pattern 1: " - Episode Title" or "- Episode Title"
-    let dash_re = Regex::new(r"^\s*[-\u{2013}]\s*(.+)").ok()?;
-    if let Some(c) = dash_re.captures(remainder) {
+    if let Some(c) = EP_DASH_RE.captures(remainder) {
         title = c.get(1)?.as_str().trim().to_string();
     } else if let Some(end) = remainder.find(')') {
         // Pattern: " (Episode Title)"
@@ -408,22 +452,15 @@ fn extract_episode_title_from_match(filename: &str, after_pos: usize) -> Option<
 fn clean_episode_title(title: &str) -> String {
     let mut t = title.to_string();
     // Remove [tags]
-    let tag_re = Regex::new(r"\[.*?\]").expect("valid tag regex");
-    t = tag_re.replace_all(&t, "").to_string();
+    t = EP_TAG_RE.replace_all(&t, "").to_string();
     // Remove quality markers
-    let quality_re = Regex::new(r"(?i)\b\d{3,4}p\b").expect("valid quality regex");
-    t = quality_re.replace_all(&t, "").to_string();
+    t = RES_RE.replace_all(&t, "").to_string();
     // Remove common technical tokens
-    let tech_re = Regex::new(r"(?i)\b(?:WEB-?DL|HDTV|BluRay|x264|x265|HEVC|10bit)\b")
-        .expect("valid tech regex");
-    t = tech_re.replace_all(&t, "").to_string();
+    t = EP_TECH_RE.replace_all(&t, "").to_string();
     // Remove parentheses
-    let paren_re = Regex::new(r"\([^)]*\)").expect("valid paren regex");
-    t = paren_re.replace_all(&t, "").to_string();
+    t = PAREN2_RE.replace_all(&t, "").to_string();
     // Remove file extensions
-    let ext_re = Regex::new(r"(?i)\.(mkv|mp4|avi|mov|wmv|flv|m4v|mpg|mpeg|webm|ts)$")
-        .expect("valid ext regex");
-    t = ext_re.replace_all(&t, "").to_string();
+    t = EP_EXT_RE.replace_all(&t, "").to_string();
 
     t.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-' || c == '_')
         .trim()
@@ -658,10 +695,9 @@ pub fn clean_title_with_year(raw: &str, extracted_year: Option<u16>) -> String {
     let mut title = raw.to_string();
 
     // 1. Preserve Vol X / Volume X
-    let vol_re = Regex::new(r"(?i)\b(Vol|Volume)\s+(\d+)\b").expect("valid vol regex");
     let mut vol_placeholders: Vec<(String, String)> = Vec::new();
     let title_clone = title.clone();
-    for caps in vol_re.captures_iter(&title_clone) {
+    for caps in VOL_RE.captures_iter(&title_clone) {
         let orig = caps.get(0).unwrap().as_str().to_string();
         let num = &caps[2];
         let placeholder = format!("VOLPLACEHOLDER{}ENDVOL", num);
@@ -689,6 +725,26 @@ pub fn clean_title_with_year(raw: &str, extracted_year: Option<u16>) -> String {
     // 5. Remove release group tags [xxx]
     title = BRACKET_RE.replace_all(&title, "").to_string();
 
+    // 5b. Strip trailing `-GROUP` suffix when preceded by technical/release tokens
+    //     so unknown scene groups (e.g. `Movie.2023.WEB-DL-UnknownGrp`) do not
+    //     pollute movie title searches while keeping hyphenated titles intact.
+    if let Some(m) = TRAILING_RELEASE_GROUP_RE.find(&title) {
+        let prefix = &title[..m.start()];
+        let prefix_no_ext = EP_EXT_RE.replace(prefix, "");
+        let has_release_token = RES_RE.is_match(&prefix_no_ext)
+            || FORMAT_RE.is_match(&prefix_no_ext)
+            || H264_RE.is_match(&prefix_no_ext)
+            || CODEC_RE.is_match(&prefix_no_ext)
+            || BIT_DEPTH_RE.is_match(&prefix_no_ext)
+            || AUDIO_RE.is_match(&prefix_no_ext)
+            || HDR10_PLUS_RE.is_match(&prefix_no_ext)
+            || SOURCE_RE.is_match(&prefix_no_ext)
+            || RELEASE_RE.is_match(&prefix_no_ext);
+        if has_release_token && !prefix.ends_with(char::is_whitespace) {
+            title.truncate(m.start());
+        }
+    }
+
     // 6. Convert separators to spaces
     title = SEP_RE.replace_all(&title, " ").to_string();
 
@@ -713,8 +769,7 @@ pub fn clean_title_with_year(raw: &str, extracted_year: Option<u16>) -> String {
             title = start_year_pat.replace_all(&title, "").to_string();
         }
     } else {
-        let year_pat = Regex::new(r"(?i)\s+(19\d{2}|20\d{2})([\s]|$)").expect("valid year pat");
-        title = year_pat
+        title = FALLBACK_YEAR_RE
             .replace_all(&title, |caps: &regex::Captures| {
                 let y = caps[1].parse::<u16>().unwrap_or(0);
                 if (1900..=2040).contains(&y) {
@@ -736,6 +791,7 @@ pub fn clean_title_with_year(raw: &str, extracted_year: Option<u16>) -> String {
     title = CODEC_RE.replace_all(&title, "").to_string();
     title = BIT_DEPTH_RE.replace_all(&title, "").to_string();
     title = AUDIO_RE.replace_all(&title, "").to_string();
+    title = HDR10_PLUS_RE.replace_all(&title, "").to_string();
     title = SOURCE_RE.replace_all(&title, "").to_string();
     title = RELEASE_RE.replace_all(&title, "").to_string();
     title = EDITION_RE.replace_all(&title, "").to_string();
@@ -743,31 +799,12 @@ pub fn clean_title_with_year(raw: &str, extracted_year: Option<u16>) -> String {
     // 11. Remove descriptor words from end (compound then single-word)
     title = SPACE_RE.replace_all(&title, " ").to_string();
 
-    let compound_end_re: Vec<Regex> = COMPOUND_END_PATTERNS
-        .iter()
-        .map(|pat| Regex::new(&format!("(?i){}", pat)).expect("valid compound regex"))
-        .collect();
-    let end_descriptor_re: Vec<Regex> = SINGLE_WORD_DESCRIPTORS
-        .iter()
-        .map(|word| {
-            Regex::new(&format!("(?i)\\s+{}\\s*$", regex::escape(word)))
-                .expect("valid descriptor regex")
-        })
-        .collect();
-    let start_descriptor_re: Vec<Regex> = SINGLE_WORD_DESCRIPTORS
-        .iter()
-        .map(|word| {
-            Regex::new(&format!("(?i)^{}\\s+", regex::escape(word)))
-                .expect("valid start descriptor regex")
-        })
-        .collect();
-
     'outer: loop {
         let before = title.clone();
-        for re in &compound_end_re {
+        for re in COMPOUND_END_RE.iter() {
             title = re.replace_all(&title, "").to_string();
         }
-        for re in &end_descriptor_re {
+        for re in END_DESCRIPTOR_RE.iter() {
             title = re.replace_all(&title, "").to_string();
         }
         let new_title = title.trim().to_string();
@@ -781,7 +818,7 @@ pub fn clean_title_with_year(raw: &str, extracted_year: Option<u16>) -> String {
     // Remove from start
     'outer2: loop {
         let before = title.clone();
-        for re in &start_descriptor_re {
+        for re in START_DESCRIPTOR_RE.iter() {
             title = re.replace_all(&title, "").to_string();
         }
         let new_title = title.trim().to_string();

@@ -16,6 +16,7 @@ use rosey_fs::{
 use rosey_metadata::{BatchIdentifier, ProviderCache, ProviderManager};
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Parser)]
 #[command(name = "rosey", version)]
@@ -486,15 +487,24 @@ async fn main() -> Result<()> {
 
             let mut results: Vec<RunResultItem> = Vec::new();
             let mut needs_review: Vec<RunResultItem> = Vec::new();
-            let identifier = BatchIdentifier::new(&config);
+            let identifier = Arc::new(BatchIdentifier::new(&config));
+            let batch_concurrency = config.scanning.concurrency_network.clamp(1, 4);
+            let paths: Vec<Utf8PathBuf> =
+                video_files.iter().map(|scan_result| scan_result.path.clone()).collect();
+            let identified = identifier
+                .identify_batch(
+                    paths,
+                    IdentifyOptions::default(),
+                    batch_concurrency,
+                    |_, _, _, _| {},
+                )
+                .await;
 
-            for scan_result in &video_files {
-                let ident =
-                    identifier.identify(&scan_result.path, IdentifyOptions::default()).await;
+            for (source_path, ident) in identified {
                 let score = score_identification_result(&ident);
                 let item = ident.item;
                 tracing::debug!(
-                    source = %scan_result.path,
+                    source = %source_path,
                     kind = ?item.kind,
                     title = item.title.as_deref().unwrap_or(""),
                     year = item.year,
@@ -510,7 +520,7 @@ async fn main() -> Result<()> {
                     tv_target.as_ref().map(|p| p.as_str()).unwrap_or(""),
                 );
                 tracing::debug!(
-                    source = %scan_result.path,
+                    source = %source_path,
                     destination = %destination,
                     confidence = score.confidence,
                     "cli run planned candidate"
@@ -518,7 +528,7 @@ async fn main() -> Result<()> {
 
                 if score.confidence < confidence {
                     tracing::debug!(
-                        source = %scan_result.path,
+                        source = %source_path,
                         confidence = score.confidence,
                         threshold = confidence,
                         "cli run queued candidate for review"

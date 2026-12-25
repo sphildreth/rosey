@@ -19,7 +19,7 @@ Rosey supports:
 2. Choose Movies and TV target folders.
 3. Scan (`s`).
 4. Build the plan (`p`).
-5. Review confidence and destination paths; fix low-confidence items (`i`) or jump to the next one (`n`).
+5. Review confidence and destination paths; accept suggestions (`a` / `A`), fix low-confidence items (`i`), or jump to the next one (`n`).
 6. Resolve destination conflicts (`c`).
 7. Run a dry-run (`d` toggles; `m` executes the current mode).
 8. Execute the move (`m`, then `y` in live mode).
@@ -37,6 +37,8 @@ d        Toggle dry-run mode
 c        Cycle conflict policy (Skip -> Replace -> Keep Both; Ask blocks live moves)
 /        Filter the plan by title (Esc clears the filter)
 i        Manually identify the selected scan result or planned item
+a        Accept the top provider suggestion for the selected Plan Preview item
+A        Accept all >=80% provider suggestions on Plan Preview
 n        Jump to the next plan item that needs review
 Del      Remove the selected planned item, or delete the selected scan directory
 D        In the removal dialog: also delete the source file from disk
@@ -78,6 +80,8 @@ Path tags such as `[tmdbid-603]` are preserved as hints, but Rosey only treats t
 
 ## Review queue
 
-Items below `identification.confidence_thresholds.yellow` are marked `~` and excluded from moves. Use `i` to identify them manually, `n` to jump between them, and `+`/`-` to adjust the threshold for the current session.
+Items below `identification.confidence_thresholds.yellow` are marked `~` and excluded from moves. When online providers return candidate matches without auto-selecting one, Rosey preserves the top ranked suggestion so you can confirm it with `a` (or bulk-accept all `>=80%` matches with `A`). You can also press `i` to open the identify overlay (which pre-loads any cached suggestions and advances to the next unresolved item on `Enter`), `n` to jump between review items, and `+`/`-` to adjust the threshold for the current session.
+
+Flat movie staging folders work out of the box (`identification.movies_always_in_own_directory` defaults to `false`). If you enable `movies_always_in_own_directory`, `rosey doctor` warns when a flat source folder contains multiple direct video files.
 
 A cleanly parsed title + year or title + season/episode reaches yellow (40) by default, so well-named files are eligible to move without an external ID. Only NFO/provider-confirmed IDs reach green. Raise the threshold if you want to review every non-confirmed item before moving.

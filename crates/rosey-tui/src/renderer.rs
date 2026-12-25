@@ -511,6 +511,22 @@ fn render_plan_detail(frame: &mut Frame, app: &AppState, area: Rect) {
                 Span::raw(item.destination.as_str()),
             ]),
         ];
+        if let Some(suggestion) = item.suggestions.first().filter(|_| item.needs_review) {
+            let year = suggestion.year.map(|y| y.to_string()).unwrap_or_else(|| "?".to_string());
+            lines.push(Line::from(vec![
+                Span::styled("Suggestion: ", app.theme.warn),
+                Span::styled(
+                    format!(
+                        "{} ({year}) [{}] ({}%)",
+                        suggestion.title,
+                        suggestion.provider.to_uppercase(),
+                        suggestion.score
+                    ),
+                    app.theme.strong,
+                ),
+                Span::raw("  (a=accept, A=accept all >=80%, i=review)"),
+            ]));
+        }
         if let Some(line) = duplicate_detail_line(app, item) {
             lines.push(line);
         }
@@ -1114,6 +1130,10 @@ fn render_help(frame: &mut Frame, app: &AppState, area: Rect) {
             Span::raw("Jump to next plan item that needs review (~ marker)"),
         ]),
         Line::from(vec![
+            Span::styled("a/A", app.theme.key),
+            Span::raw("Accept top suggestion (a) or all >=80% suggestions (A) on Plan Preview"),
+        ]),
+        Line::from(vec![
             Span::styled("r  ", app.theme.key),
             Span::raw("Inspect last move journal on Logs / Recovery"),
         ]),
@@ -1688,6 +1708,7 @@ mod tests {
             score: Score { confidence: 80, reasons: Vec::new() },
             destination: Utf8PathBuf::from("/movies/Movie (2020)/Movie.mkv"),
             needs_review: false,
+            suggestions: Vec::new(),
         });
 
         let text = render_text(&app);
@@ -1719,6 +1740,7 @@ mod tests {
             score: Score { confidence: 80, reasons: Vec::new() },
             destination: Utf8PathBuf::from("/movies/Movie (2020)/Movie.mkv"),
             needs_review: false,
+            suggestions: Vec::new(),
         });
 
         let text = render_text(&app);
@@ -1792,6 +1814,7 @@ mod tests {
             score: Score { confidence: 90, reasons: Vec::new() },
             destination: Utf8PathBuf::from("/movies/Movie (2020)/Movie.mkv"),
             needs_review: false,
+            suggestions: Vec::new(),
         });
         app.rebuild_filtered();
 
@@ -1826,6 +1849,7 @@ mod tests {
                 score: Score { confidence: 80, reasons: Vec::new() },
                 destination: Utf8PathBuf::from(format!("/movies/{title} (2020)/{title}.mkv")),
                 needs_review: false,
+                suggestions: Vec::new(),
             });
         }
         app.rebuild_filtered();
@@ -1871,6 +1895,7 @@ mod tests {
             score: Score { confidence: 90, reasons: Vec::new() },
             destination: duplicate_dir.join("Movie (2020).mkv"),
             needs_review: false,
+            suggestions: Vec::new(),
         });
         app.rebuild_filtered();
 
@@ -1904,6 +1929,7 @@ mod tests {
             score: Score { confidence: 50, reasons: Vec::new() },
             destination: Utf8PathBuf::from("/movies/Movie (2020)/Movie.mkv"),
             needs_review: false,
+            suggestions: Vec::new(),
         });
         app.rebuild_filtered();
         app.begin_manual_edit();

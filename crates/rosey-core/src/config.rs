@@ -222,7 +222,7 @@ pub struct IdentificationConfig {
     pub prefer_nfo_ids: bool,
     #[serde(default = "default_sixty")]
     pub minimum_movie_duration_minutes: u32,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub movies_always_in_own_directory: bool,
     #[serde(default)]
     pub title_remove_segments: Vec<String>,
@@ -257,7 +257,7 @@ impl Default for IdentificationConfig {
             confidence_thresholds: default_thresholds(),
             prefer_nfo_ids: true,
             minimum_movie_duration_minutes: default_sixty(),
-            movies_always_in_own_directory: true,
+            movies_always_in_own_directory: false,
             title_remove_segments: Vec::new(),
         }
     }

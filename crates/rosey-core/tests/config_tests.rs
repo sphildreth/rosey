@@ -63,6 +63,7 @@ mod config_tests {
         assert_eq!(cfg.identification.confidence_thresholds.green, 70);
         assert_eq!(cfg.identification.confidence_thresholds.yellow, 40);
         assert!(cfg.identification.prefer_nfo_ids);
+        assert!(!cfg.identification.movies_always_in_own_directory);
         assert!(cfg.identification.title_remove_segments.is_empty());
         assert_eq!(cfg.providers.cache_ttl_days, 30);
         assert_eq!(cfg.logging.level, "INFO");

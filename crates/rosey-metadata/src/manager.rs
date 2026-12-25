@@ -298,6 +298,36 @@ impl ProviderManager {
         result
     }
 
+    /// Find TMDB movie/TV results by an IMDb title ID (`tt...`).
+    pub async fn find_by_imdb_id(&self, imdb_id: &str, use_cache: bool) -> Option<Value> {
+        if !self.enabled || self.tmdb.is_none() {
+            return None;
+        }
+
+        let raw_key = imdb_id.trim();
+        if raw_key.is_empty() {
+            return None;
+        }
+        let cache_key = self.tmdb_key(raw_key);
+
+        if use_cache {
+            if let Some(cached) = self.cache.get("tmdb", "find_by_imdb", &cache_key) {
+                return Some(cached);
+            }
+        }
+
+        let tmdb = self.tmdb.as_ref().unwrap();
+        let result = tmdb.find_by_external_id(raw_key, "imdb_id").await;
+
+        if let Some(ref data) = result {
+            if use_cache {
+                let _ = self.cache.set("tmdb", "find_by_imdb", &cache_key, data);
+            }
+        }
+
+        result
+    }
+
     /// Resolve a TMDB person from an IMDb name ID.
     pub async fn find_tmdb_person_by_imdb_id(
         &self,

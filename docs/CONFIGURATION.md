@@ -50,7 +50,7 @@ If the file is missing or invalid, Rosey uses built-in defaults.
     },
     "prefer_nfo_ids": true,
     "minimum_movie_duration_minutes": 60,
-    "movies_always_in_own_directory": true,
+    "movies_always_in_own_directory": false,
     "title_remove_segments": ["fan edit", "director commentary"]
   },
   "providers": {
@@ -74,7 +74,7 @@ If the file is missing or invalid, Rosey uses built-in defaults.
 
 ## Current Support
 
-The TUI reads configured source, movie target, TV target, theme, dry-run mode, confirm-delete mode, conflict policy, scan concurrency, symlink behavior, confidence thresholds, title remove segments, provider settings, and auto-delete patterns. On the Settings screen, use Up/Down to select a field, `e` to edit it, and `w` or `s` to save the runtime snapshot back to `rosey.json`. The Doctor screen reports whether configured paths, provider settings, cache paths, and system tools look usable.
+The TUI reads configured source, movie target, TV target, theme, dry-run mode, confirm-delete mode, conflict policy, scan concurrency, symlink behavior, confidence thresholds, `movies_always_in_own_directory`, `minimum_movie_duration_minutes`, title remove segments, provider settings, and auto-delete patterns. On the Settings screen, use Up/Down to select a field, `e` to edit it, and `w` or `s` to save the runtime snapshot back to `rosey.json`. The Doctor screen reports whether configured paths, provider settings, cache paths, flat-movie directory constraints, and system tools look usable.
 
 The CLI reads configured source and target paths, scan concurrency, symlink behavior, conflict policy, confidence thresholds, identification settings, title remove segments, and provider settings. `rosey-cli doctor` reports configuration and system readiness, with `--json` for machine-readable output. `rosey-cli run --save-config` persists explicitly supplied path arguments. CLI live moves still require `--no-dry-run`; a stored `behavior.dry_run = false` does not make `rosey-cli run` destructive by default.
 
@@ -99,7 +99,7 @@ The following keys are parsed and preserved but are not currently used by the Ru
 
 - `ui.window`, `ui.splitters`
 - `behavior.auto_select_green`
-- `scanning.concurrency_network` (Doctor reports it, but the TUI uses `concurrency_local`)
+- `scanning.concurrency_network` (caps bounded concurrent provider lookups during batch planning, clamped to `1..=4`)
 - `scanning.enforce_one_media_per_folder`
 - `identification.prefer_nfo_ids`
 - `logging.redact_secrets` (Rosey does not log provider API keys, so there is nothing to redact today)

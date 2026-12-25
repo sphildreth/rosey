@@ -11,6 +11,25 @@ date or duration estimates.
 
 ### Added
 
+- **Automated bulk movie identification and suggestions:** movie auto-search
+  now runs even without a parsed year, falls back across `±1` year release
+  drift, normalizes Latin diacritics and `&`/`and`, checks `original_title`,
+  strips modern release tags (`REMUX`, `AV1`, `HDR10+`, `DoVi`) and trailing
+  `-GROUP` suffixes, and confirms `[imdbid-tt...]` path tags via TMDB `/find`.
+  When no single match is auto-selected, up to 5 ranked `ProviderSuggestion`
+  entries are preserved on `IdentificationResult` and TUI `IdentifiedItem`. See
+  [ADR-0011](design/adr/0011-bulk-movie-identification-and-suggestions.md).
+- **Concurrent batch identification:** `BatchIdentifier::identify_batch`
+  processes batch lookups with bounded concurrency (`concurrency_network`) in
+  both `rosey-cli run` and TUI planning, backed by a thread-safe
+  `ProviderCache`.
+- **TUI bulk suggestion accept & planned review loop:** Plan Preview shows
+  top suggestions for `needs_review` items, adds `a` (accept selected) and `A`
+  (accept all `>=80%`), pre-loads suggestions into the identify overlay,
+  advances across `ManualEditTarget::Planned` items on `Enter`, and exposes
+  `Movies Own Directory` and `Min Movie Duration` in Settings. `rosey doctor`
+  warns when `movies_always_in_own_directory` is enabled for a flat directory
+  with multiple video files.
 - **Identification provenance:** path-embedded `[tmdbid-*]` and `[imdbid-*]`
   values are now stored under `path_tmdbid` / `path_imdbid` and only promoted to
   the trusted `tmdbid` / `imdbid` metadata after an NFO or provider/cache lookup

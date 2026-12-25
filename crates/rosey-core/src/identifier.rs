@@ -142,7 +142,7 @@ pub fn identify_file_with_options(
         }
     }
 
-    IdentificationResult { item, reasons, errors }
+    IdentificationResult { item, reasons, errors, suggestions: Vec::new() }
 }
 
 fn identify_movie_with_constraints(

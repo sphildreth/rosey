@@ -54,6 +54,7 @@ pub fn run_doctor(config: &RoseyConfig) -> DoctorReport {
     check_cache_path(&config_path, &mut checks);
     check_log_path(&config.logging.file_path, &mut checks);
     check_confidence_thresholds(config, &mut checks);
+    check_identification_config(config, &mut checks);
     check_worker_counts(config, &mut checks);
     check_conflict_policy(&config.behavior.conflict_policy, &mut checks);
     check_theme(&config.ui.theme, &mut checks);
@@ -272,6 +273,43 @@ fn check_confidence_thresholds(config: &RoseyConfig, checks: &mut Vec<DoctorChec
             "Confidence thresholds",
             "Confidence thresholds are in the expected order.",
             format!("green={green}, yellow={yellow}"),
+        ));
+    }
+}
+
+fn check_identification_config(config: &RoseyConfig, checks: &mut Vec<DoctorCheck>) {
+    if !config.identification.movies_always_in_own_directory {
+        return;
+    }
+
+    let source = config.paths.source.trim();
+    if source.is_empty() {
+        return;
+    }
+
+    let source_path = Path::new(source);
+    let Ok(entries) = std::fs::read_dir(source_path) else {
+        return;
+    };
+
+    const VIDEO_EXTS: &[&str] = &["mkv", "mp4", "avi", "mov", "wmv", "flv", "webm", "m4v"];
+    let direct_video_count = entries
+        .flatten()
+        .filter(|entry| {
+            let path = entry.path();
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| VIDEO_EXTS.iter().any(|v| ext.eq_ignore_ascii_case(v)))
+        })
+        .count();
+
+    if direct_video_count >= 2 {
+        checks.push(warn(
+            "Movie directory rule",
+            "Source directory contains multiple flat video files while movies_always_in_own_directory is enabled; they will be classified as Unknown unless disabled.",
+            format!("{direct_video_count} direct video files in {source}"),
         ));
     }
 }
@@ -569,5 +607,39 @@ mod tests {
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].status, DoctorStatus::Warn);
         assert_eq!(checks[0].name, "TUI theme");
+    }
+
+    #[test]
+    fn identification_check_warns_for_flat_movies_when_own_dir_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Movie.One.2020.mkv"), b"").unwrap();
+        std::fs::write(dir.path().join("Movie.Two.2021.mp4"), b"").unwrap();
+
+        let mut config = RoseyConfig::default();
+        config.paths.source = dir.path().to_string_lossy().into_owned();
+        config.identification.movies_always_in_own_directory = true;
+
+        let mut checks = Vec::new();
+        check_identification_config(&config, &mut checks);
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, DoctorStatus::Warn);
+        assert_eq!(checks[0].name, "Movie directory rule");
+    }
+
+    #[test]
+    fn identification_check_ok_when_own_dir_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Movie.One.2020.mkv"), b"").unwrap();
+        std::fs::write(dir.path().join("Movie.Two.2021.mp4"), b"").unwrap();
+
+        let mut config = RoseyConfig::default();
+        config.paths.source = dir.path().to_string_lossy().into_owned();
+        config.identification.movies_always_in_own_directory = false;
+
+        let mut checks = Vec::new();
+        check_identification_config(&config, &mut checks);
+
+        assert!(checks.is_empty());
     }
 }

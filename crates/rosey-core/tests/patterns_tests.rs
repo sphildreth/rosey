@@ -399,3 +399,22 @@ fn year_context_with_multibyte_characters_does_not_panic() {
     assert_eq!(extract_year("Amélie.2001.édition"), Some(2001));
     assert_eq!(extract_year("映画.2001.日本語"), Some(2001));
 }
+
+#[test]
+fn clean_strips_modern_codecs_sources_and_trailing_release_group() {
+    assert_eq!(
+        clean_title_with_year(
+            "Dune.Part.Two.2024.2160p.REMUX.DoVi.HDR10+.AV1-UnknownGrp",
+            Some(2024)
+        ),
+        "Dune"
+    );
+    assert_eq!(
+        clean_title_with_year("Inception.2010.1080p.BluRay.x264-SPARKS", Some(2010)),
+        "Inception"
+    );
+    assert_eq!(clean_title_with_year("Movie.2023.WEB-DL-SomeGroup", Some(2023)), "Movie");
+    assert_eq!(clean_title_with_year("X-Men.2000.1080p.BluRay-FGT", Some(2000)), "X-Men");
+    assert_eq!(clean_title("Spider-Man"), "Spider-Man");
+    assert_eq!(clean_title("Catch-22"), "Catch 22");
+}
